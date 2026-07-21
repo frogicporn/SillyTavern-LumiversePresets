@@ -146,6 +146,11 @@ export function extractVariables(preset) {
     for (const group of Object.values(preset.promptVariables || {})) {
         for (const [k, v] of Object.entries(group || {})) out[k] = v;
     }
+    // orphan reads seed as empty string — same resolution as before the user
+    // sets them, but now visible and editable
+    for (const names of extractInferredVariables(preset).values()) {
+        for (const n of names) { if (!(n in out)) out[n] = ''; }
+    }
     return out;
 }
 
@@ -173,6 +178,65 @@ export function extractStepTitles(preset) {
         }
     }
     return titles;
+}
+
+/**
+ * Orphan-variable detection: plain-scope variables a preset READS
+ * ({{getvar::x}}, {{var::x}}, {{.x}}, {{if .x}}) but never defines (block
+ * variable defs / promptVariables) and never writes ({{setvar}} et al.).
+ * These are knobs the author expects someone to set — surface them.
+ *
+ * Excluded on purpose: chat-persisted (@/chatvar) and global ($/gvar) scopes
+ * (runtime state, not preset knobs), loop variables bound by the iteration
+ * macros, let-bound names, and {{hasvar}}-only probes (seeding those would
+ * flip existence checks).
+ *
+ * Returns Map<blockId, string[]> keyed by the first block that reads each name.
+ */
+export function extractInferredVariables(preset) {
+    const defined = new Set();
+    const written = new Set();
+    const bound = new Set(['item']); // default loop var
+    for (const b of preset.blocks || []) {
+        for (const d of b.variables || []) defined.add(d.name);
+    }
+    for (const group of Object.values(preset.promptVariables || {})) {
+        for (const k of Object.keys(group || {})) defined.add(k);
+    }
+    const allTexts = [];
+    for (const b of preset.blocks || []) {
+        if (b.content) allTexts.push([b.id, b.content]);
+    }
+    for (const [, text] of allTexts) {
+        for (const m of text.matchAll(/\{\{\s*(?:setvar|addvar|incvar|decvar)::\s*([A-Za-z_][\w-]*)/gi)) written.add(m[1]);
+        for (const m of text.matchAll(/\{\{\s*(?:foreach|each|for_each|map|collect|filter|some|every)::[^:{}]*::\s*([A-Za-z_][\w-]*)/gi)) bound.add(m[1]);
+        for (const m of text.matchAll(/\{\{\s*(?:let|withVar|scope)::\s*([A-Za-z_][\w-]*)/gi)) bound.add(m[1]);
+    }
+    const isBound = (name) => {
+        const base = name.replace(/_(?:index|number|count|first|last)$/, '');
+        return bound.has(name) || bound.has(base);
+    };
+    const orphans = new Map(); // name -> first blockId
+    const READ_RES = [
+        /\{\{\s*(?:getvar|var)::\s*([A-Za-z_][\w-]*)\s*(?:\}\}|::)/gi,
+        /\{\{\s*\.([A-Za-z_][\w-]*)\s*\}\}/g,
+        /\{\{\s*#?(?:if|elseif|unless)\s+!?\s*\.([A-Za-z_][\w-]*)/gi,
+    ];
+    for (const [blockId, text] of allTexts) {
+        for (const re of READ_RES) {
+            for (const m of text.matchAll(re)) {
+                const name = m[1];
+                if (defined.has(name) || written.has(name) || isBound(name)) continue;
+                if (!orphans.has(name)) orphans.set(name, blockId);
+            }
+        }
+    }
+    const byBlock = new Map();
+    for (const [name, blockId] of orphans) {
+        if (!byBlock.has(blockId)) byBlock.set(blockId, []);
+        byBlock.get(blockId).push(name);
+    }
+    return byBlock;
 }
 
 export function extractVariableGroups(preset) {
@@ -217,6 +281,24 @@ export function extractVariableGroups(preset) {
             name: (b.name || 'Variables').trim(),
             vars: b.variables.map(d => makeVar(d.name, d, d.defaultValue)),
         });
+    }
+    // orphan variables: read but never defined or written — expose them so
+    // presets with undeclared knobs are tunable instead of silently empty
+    for (const [blockId, names] of extractInferredVariables(preset)) {
+        const block = (preset.blocks || []).find(b => b.id === blockId);
+        const vars = names.map(n => ({
+            name: n,
+            label: n,
+            authorLabel: n,
+            type: 'text',
+            min: null, max: null, step: null,
+            description: 'Referenced by this preset but never defined or set — the value you enter here fills it.',
+            options: [],
+            inferred: true,
+        }));
+        const existing = groups.find(g => g.id === blockId);
+        if (existing) existing.vars.push(...vars);
+        else groups.push({ id: blockId, name: (block?.name || 'Undeclared variables').trim(), vars });
     }
     return groups;
 }
@@ -316,6 +398,7 @@ export function convertPreset(json, { uuid = () => crypto.randomUUID() } = {}) {
         stPreset, report,
         variables: extractVariables(p),
         variableGroups: extractVariableGroups(p),
+        inferredVariables: [...extractInferredVariables(p).values()].flat(),
         lumiName: p.name || 'Lumiverse Preset',
     };
 }

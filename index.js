@@ -62,7 +62,7 @@ function onPromptReady(data) {
 // ---------- import ----------
 async function importPresetFile(file) {
     const json = JSON.parse(await file.text());
-    const { stPreset, report, variables, variableGroups, lumiName } = convertPreset(json);
+    const { stPreset, report, variables, variableGroups, inferredVariables, lumiName } = convertPreset(json);
     const presetManager = ctx.getPresetManager('openai');
 
     const norm = (n) => String(n ?? '').trim();
@@ -96,11 +96,11 @@ async function importPresetFile(file) {
     const preset = presetManager.findPreset(name);
     if (preset !== undefined) presetManager.selectPreset(preset);
 
-    showImportReport(name, stPreset, regexScripts, report.summary(), variables);
+    showImportReport(name, stPreset, regexScripts, report.summary(), variables, inferredVariables);
     renderPanel();
 }
 
-function showImportReport(name, stPreset, regexScripts, summary, variables) {
+function showImportReport(name, stPreset, regexScripts, summary, variables, inferredVariables = []) {
     const esc = (s) => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
     const list = (arr) => arr.length ? `<code>${arr.map(esc).join('</code>, <code>')}</code>` : '<em>none</em>';
     const html = `
@@ -109,6 +109,7 @@ function showImportReport(name, stPreset, regexScripts, summary, variables) {
         <p>${stPreset.prompts.length} prompt blocks · ${regexScripts.length} regex scripts installed · ${Object.keys(variables).length} variables</p>
         <p><strong>Stubbed macros</strong> (Lumiverse server features, resolve to empty): ${list(summary.stubbed)}</p>
         <p><strong>Unknown macros</strong> (left as literal text, same as Lumiverse): ${list(summary.unknown)}</p>
+        <p><strong>Undeclared variables</strong> (read by the preset but never defined — editable rows added under their blocks): ${list(inferredVariables)}</p>
         <p>Variables are editable in the <strong>Lumiverse</strong> panel under the prompt list in AI Response Configuration.</p>
         </div>`;
     ctx.callGenericPopup(html, ctx.POPUP_TYPE?.TEXT ?? 1, '', { okButton: 'Nice' });
@@ -128,8 +129,10 @@ function varRowHtml(def, value) {
     if (typeof def === 'string') def = { name: def, label: def, type: null };
     const tipBase = def.authorLabel && def.authorLabel !== def.label ? `${def.authorLabel} (${def.name})` : def.name;
     const tip = esc(def.description ? `${tipBase} — ${def.description}` : tipBase);
-    const head = `<div class="lvp_var" data-key="${esc(def.name)}" data-type="${esc(def.type || '')}">
-        <span class="lvp_var_name" title="${tip}">${esc(def.label)}</span>`;
+    const inferredCls = def.inferred ? ' lvp_var_inferred' : '';
+    const inferredIcon = def.inferred ? '<i class="fa-solid fa-circle-question" title="Undeclared in the preset"></i> ' : '';
+    const head = `<div class="lvp_var${inferredCls}" data-key="${esc(def.name)}" data-type="${esc(def.type || '')}">
+        <span class="lvp_var_name" title="${tip}">${inferredIcon}${esc(def.label)}</span>`;
 
     const numeric = def.type === 'slider' || def.type === 'number'
         || (!def.type && value !== '' && !Number.isNaN(Number(value)));

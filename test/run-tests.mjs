@@ -318,6 +318,40 @@ function makeAdapter(over = {}) {
     check('calc owned', rewriteContent('{{calc::1+2}}', r), '{{lv:calc::1+2}}');
 }
 
+// ---------- orphan (inferred) variable detection ----------
+{
+    const { extractInferredVariables, extractVariableGroups, extractVariables } = await import('../src/importer.js');
+    const preset = {
+        blocks: [
+            { id: 'ooc', name: 'Lumia OOCs', content: 'Timing: Every {{getvar::lumia_ooc}} weaves.' },
+            { id: 'set', name: 'Setter', content: '{{setvar::cot_effort::high}} uses {{getvar::cot_effort}}' },
+            { id: 'chat', name: 'Counter', content: '{{setchatvar::sb_turns::0}} {{getchatvar::sb_turns}} {{@sb_turns}}' },
+            { id: 'loop', name: 'Loop', content: '{{foreach::a,b::pet}}{{.pet}} {{.pet_index}}{{/foreach}} {{.item}}' },
+            { id: 'defd', name: 'Defined', content: '{{.word_max}} {{if .word_max > 3}}x{{/if}}', variables: [{ name: 'word_max', label: 'Max', type: 'number', defaultValue: 800 }] },
+            { id: 'cond', name: 'Conditional', content: '{{if .Interiority}}deep{{/if}} {{#if !.VisualsOFF}}v{{/if}}' },
+            { id: 'probe', name: 'Probe', content: '{{hasvar::maybe_set}}' },
+            { id: 'let', name: 'Letter', content: '{{let::tone::grim}}{{.tone}}{{/let}}' },
+        ],
+        promptVariables: { defd: { word_max: 800 } },
+    };
+    const inferred = extractInferredVariables(preset);
+    const flat = [...inferred.values()].flat().sort();
+    check('orphans found', flat, ['Interiority', 'VisualsOFF', 'lumia_ooc']);
+    check('orphan keyed to reading block', inferred.get('ooc'), ['lumia_ooc']);
+    const groups = extractVariableGroups(preset);
+    const oocGroup = groups.find(g => g.id === 'ooc');
+    check('orphan group under its block', oocGroup?.name, 'Lumia OOCs');
+    check('orphan flagged inferred', oocGroup?.vars[0], {
+        name: 'lumia_ooc', label: 'lumia_ooc', authorLabel: 'lumia_ooc', type: 'text',
+        min: null, max: null, step: null,
+        description: 'Referenced by this preset but never defined or set — the value you enter here fills it.',
+        options: [], inferred: true,
+    });
+    check('defined block keeps its group', groups.find(g => g.id === 'defd')?.vars.map(v => v.name), ['word_max']);
+    const vars = extractVariables(preset);
+    check('orphans seeded empty, defined keep values', [vars.lumia_ooc, vars.word_max, 'cot_effort' in vars], ['', 800, false]);
+}
+
 // ---------- variable group extraction ----------
 {
     const { extractVariableGroups } = await import('../src/importer.js');
@@ -420,7 +454,7 @@ const presets = existsSync(dir)
 if (!presets.length) console.warn(`(no corpus presets in ${dir} — unit tests only)`);
 for (const { label, file } of presets) {
     const json = JSON.parse(readFileSync(file, 'utf-8'));
-    const { stPreset, report, variables } = convertPreset(json);
+    const { stPreset, report, variables, inferredVariables } = convertPreset(json);
     const regex = convertRegexScripts(json, label);
 
     const ev = createEvaluator(makeAdapter({
@@ -445,6 +479,7 @@ for (const { label, file } of presets) {
     console.log(`${label}: ${stPreset.prompts.length} prompts, ${before}→${chat.length} after eval, ${regex.length} regex, ${Object.keys(variables).length} sliders`);
     console.log(`  stubbed: ${sum.stubbed.join(', ') || '(none)'}`);
     console.log(`  unknown: ${sum.unknown.join(', ') || '(none)'}`);
+    console.log(`  inferred vars: ${inferredVariables.join(', ') || '(none)'}`);
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

@@ -6,6 +6,7 @@
 import { createEvaluator } from './src/evaluator.js';
 import { convertPreset, convertRegexScripts } from './src/importer.js';
 import { createLumiaProvider } from './src/lumia.js';
+import { rollFormula } from './src/macro-lib.js';
 
 const MODULE = 'lumiversePresets';
 const ctx = SillyTavern.getContext();
@@ -36,7 +37,18 @@ const evaluator = createEvaluator({
     setChatVar: (n, v) => ctx.variables.local.set(n, v),
     getGlobalVar: (n) => ctx.variables.global.get(n),
     setGlobalVar: (n, v) => ctx.variables.global.set(n, v),
-    getSliders: () => activeLumiEntry()?.variables || {},
+    getSliders: () => {
+        const entry = activeLumiEntry();
+        if (!entry) return {};
+        const out = { ...entry.variables };
+        // dice-mode variables re-roll on every generation (stand-in for
+        // Lumiverse dice extensions); invalid formulas fall back to the raw value
+        for (const [name, formula] of Object.entries(entry.diceVars || {})) {
+            const rolled = rollFormula(formula);
+            if (rolled !== null) out[name] = rolled;
+        }
+        return out;
+    },
     lumia: (head, args) => lumia.resolve(head, args),
     reasoningFmt: (kind) => {
         const r = ctx.powerUserSettings?.reasoning;
@@ -123,7 +135,7 @@ function niceMax(v) {
     return Math.pow(10, Math.ceil(Math.log10(m)));
 }
 
-function varRowHtml(def, value) {
+function varRowHtml(def, value, diceFormula) {
     const esc = (s) => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
     // tolerate pre-metadata imports where vars were plain name strings
     if (typeof def === 'string') def = { name: def, label: def, type: null };
@@ -131,8 +143,16 @@ function varRowHtml(def, value) {
     const tip = esc(def.description ? `${tipBase} — ${def.description}` : tipBase);
     const inferredCls = def.inferred ? ' lvp_var_inferred' : '';
     const inferredIcon = def.inferred ? '<i class="fa-solid fa-circle-question" title="Undeclared in the preset"></i> ' : '';
-    const head = `<div class="lvp_var${inferredCls}" data-key="${esc(def.name)}" data-type="${esc(def.type || '')}">
-        <span class="lvp_var_name" title="${tip}">${inferredIcon}${esc(def.label)}</span>`;
+    const diceActive = typeof diceFormula === 'string';
+    const diceBtn = def.inferred
+        ? `<i class="fa-solid fa-dice-d20 lvp_dice_btn${diceActive ? ' lvp_dice_on' : ''}" title="${diceActive ? 'Rolled fresh every generation — click for a fixed value' : 'Roll this each generation (dice notation, e.g. 1d20)'}"></i>`
+        : '';
+    const head = `<div class="lvp_var${inferredCls}${diceActive ? ' lvp_var_dice' : ''}" data-key="${esc(def.name)}" data-type="${esc(def.type || '')}">
+        <span class="lvp_var_name" title="${tip}">${inferredIcon}${esc(def.label)}${diceBtn}</span>`;
+
+    if (diceActive) {
+        return `${head}<input type="text" class="lvp_dice_formula text_pole" value="${esc(diceFormula)}" placeholder="1d20"></div>`;
+    }
 
     const numeric = def.type === 'slider' || def.type === 'number'
         || (!def.type && value !== '' && !Number.isNaN(Number(value)));
@@ -173,6 +193,8 @@ function bindVarRows(root) {
         const textBox = row.querySelector('.lvp_text');
         const select = row.querySelector('.lvp_select');
         const toggle = row.querySelector('.lvp_switch');
+        const diceBox = row.querySelector('.lvp_dice_formula');
+        const diceBtn = row.querySelector('.lvp_dice_btn');
         if (slider && numBox) {
             slider.addEventListener('input', () => { numBox.value = slider.value; save(slider.value); });
             numBox.addEventListener('input', () => { slider.value = numBox.value; save(numBox.value); });
@@ -180,6 +202,22 @@ function bindVarRows(root) {
         if (textBox) textBox.addEventListener('input', () => save(textBox.value));
         if (select) select.addEventListener('change', () => save(select.value));
         if (toggle) toggle.addEventListener('change', () => save(toggle.checked ? 1 : 0));
+        if (diceBox) diceBox.addEventListener('input', () => {
+            const e = activeLumiEntry();
+            if (!e) return;
+            (e.diceVars = e.diceVars || {})[key] = diceBox.value.trim();
+            ctx.saveSettingsDebounced();
+        });
+        if (diceBtn) diceBtn.addEventListener('click', () => {
+            const e = activeLumiEntry();
+            if (!e) return;
+            e.diceVars = e.diceVars || {};
+            if (key in e.diceVars) delete e.diceVars[key];
+            else e.diceVars[key] = /^\d+d\d+$/i.test(String(e.variables[key] ?? '').trim()) ? String(e.variables[key]).trim() : '1d20';
+            ctx.saveSettingsDebounced();
+            document.querySelectorAll('.lvp_inline_row, #lvp_panel .lvp_inline').forEach(el => el.remove());
+            injectInlineVars();
+        });
     }
 }
 
@@ -213,7 +251,7 @@ function injectInlineVars() {
         // MutationObserver retries on the next list render.
         const li = group.id !== null ? list.querySelector(`li[data-pm-identifier="${CSS.escape(group.id)}"]`) : null;
         const inner = `<details open><summary><i class="fa-solid fa-sliders"></i> ${vars.length} variable${vars.length > 1 ? 's' : ''}</summary>
-            <div class="lvp_vars">${vars.map(v => varRowHtml(v, entry.variables[v.name])).join('')}</div></details>`;
+            <div class="lvp_vars">${vars.map(v => varRowHtml(v, entry.variables[v.name], entry.diceVars?.[v.name])).join('')}</div></details>`;
         let box;
         if (li) {
             box = document.createElement('li');

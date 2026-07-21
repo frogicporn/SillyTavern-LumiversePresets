@@ -318,6 +318,26 @@ function makeAdapter(over = {}) {
     check('calc owned', rewriteContent('{{calc::1+2}}', r), '{{lv:calc::1+2}}');
 }
 
+// ---------- dice-mode variables ----------
+{
+    const { rollFormula } = await import('../src/macro-lib.js');
+    for (let i = 0; i < 20; i++) {
+        const v = Number(rollFormula('2d6'));
+        if (v < 2 || v > 12) { check('rollFormula 2d6 bounds', v, 'in [2,12]'); break; }
+    }
+    check('rollFormula 1d1', rollFormula('1d1'), '1');
+    check('rollFormula invalid', rollFormula('banana'), null);
+    check('rollFormula zero-faced', rollFormula('1d0'), null);
+    check('rollFormula whitespace ok', Number(rollFormula(' 1d20 ')) >= 1, true);
+
+    // getSliders is consulted fresh on every generation, so dice values re-roll
+    let gen = 0;
+    const ev = createEvaluator(makeAdapter({ getSliders: () => ({ chaosRoll: String(++gen) }) }));
+    const a = ev.evalText('{{lv:.chaosRoll}}', ev.newState());
+    const b = ev.evalText('{{lv:.chaosRoll}}', ev.newState());
+    check('slider values re-seed per generation', [a, b], ['1', '2']);
+}
+
 // ---------- orphan (inferred) variable detection ----------
 {
     const { extractInferredVariables, extractVariableGroups, extractVariables } = await import('../src/importer.js');

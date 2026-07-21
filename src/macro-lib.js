@@ -556,18 +556,7 @@ export const MACRO_LIB = {
             return options.length ? options[randBelow(options.length)] : '';
         },
     },
-    dice: {
-        fn(ctx) {
-            const spec = /^(\d+)d(\d+)$/i.exec(ctx.arg(0) || '1d6');
-            if (!spec) return '0';
-            const rolls = Math.min(parseInt(spec[1], 10), 100);
-            const faces = parseInt(spec[2], 10);
-            if (rolls < 1 || faces < 1) return '0';
-            let total = 0;
-            for (let r = 0; r < rolls; r++) total += 1 + randBelow(faces);
-            return String(total);
-        },
-    },
+    dice: { fn: (ctx) => rollFormula(ctx.arg(0) || '1d6') ?? '0' },
 
     // ===== iteration (scoped) =====
     foreach: {
@@ -667,6 +656,18 @@ function listItems(ctx) {
 }
 
 const randBelow = (n) => Math.floor(Math.random() * n);
+
+/** Roll NdS dice notation. Returns the total as a string, or null when the spec is invalid. */
+export function rollFormula(spec) {
+    const m = /^\s*(\d+)d(\d+)\s*$/i.exec(String(spec ?? ''));
+    if (!m) return null;
+    const rolls = Math.min(parseInt(m[1], 10), 100);
+    const faces = parseInt(m[2], 10);
+    if (rolls < 1 || faces < 1) return null;
+    let total = 0;
+    for (let r = 0; r < rolls; r++) total += 1 + randBelow(faces);
+    return String(total);
+}
 
 /** lowercased name (aliases included) → definition */
 export const LIB_INDEX = new Map();

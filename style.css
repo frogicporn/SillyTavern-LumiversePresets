@@ -121,6 +121,29 @@
     opacity: 0.8;
 }
 
+.lvp_dice_btn {
+    margin-left: 6px;
+    cursor: pointer;
+    opacity: 0.45;
+}
+
+.lvp_dice_btn:hover { opacity: 1; }
+
+.lvp_dice_btn.lvp_dice_on {
+    opacity: 1;
+    color: var(--SmartThemeQuoteColor, #b39ddb);
+}
+
+.lvp_var_dice input.lvp_dice_formula {
+    grid-column: 1 / -1;
+    width: 7em;
+    background-color: var(--black30a, rgba(0, 0, 0, 0.3));
+    color: var(--SmartThemeQuoteColor, #b39ddb);
+    border: 1px solid var(--SmartThemeBorderColor, #444);
+    border-radius: 5px;
+    font-family: monospace;
+}
+
 .lvp_var input.lvp_num {
     grid-column: 2;
     width: 4.8em;

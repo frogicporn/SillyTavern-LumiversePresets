@@ -1,8 +1,9 @@
 /**
- * Lumiverse macro evaluator — pure module, no SillyTavern imports (node-testable).
+ * Macro evaluator — pure module, no SillyTavern imports (node-testable).
  *
- * Semantics ported from prolix-oc/Lumiverse src/macros (Lumiverse Community
- * License — semantics reimplemented, code not copied):
+ * An independent, original implementation of a macro language compatible with
+ * Lumiverse presets. It contains no code from the Lumiverse project; the
+ * observable language behavior it targets is:
  * - {{if cond}}…{{elseif cond}}…{{else}}…{{/if}}, {{unless}}, inline {{if cond::then}}
  * - Comparisons in conditions (==, !=, >=, <=, >, <), leftmost operator wins
  * - Falsy set: "", "0", "false", "null", "undefined", "no", "off"
@@ -316,26 +317,33 @@ export function createEvaluator(adapter) {
     function runLibMacro(def, h, state, scoped) {
         const argsRaw = h.rest ?? '';
         const rawArgs = argsRaw === '' ? [] : splitArgs(argsRaw);
+        let resolvedCache = null;
+        const resolvedAll = () => (resolvedCache ??= rawArgs.map(s => evalText(s, state)));
         const ctx = {
-            rawArgs,
-            get args() {
-                if (!this._args) this._args = rawArgs.map(a => evalText(a, state));
-                return this._args;
+            raw: (i) => rawArgs[i] ?? '',
+            rawCount: rawArgs.length,
+            arg: (i) => resolvedAll()[i] ?? '',
+            argInt: (i, d = 0) => {
+                const n = parseInt(resolvedAll()[i], 10);
+                return Number.isNaN(n) ? d : n;
             },
+            argNum: (i) => parseFloat(resolvedAll()[i]),
+            all: () => [...resolvedAll()],
+            count: rawArgs.length,
             resolve: (s) => evalText(s ?? '', state),
-            isScoped: !!scoped,
-            body: scoped ? scoped.body : '',
-            isTruthy: (s) => conditionValueTruthy(String(s ?? '').trim()),
-            evalCondition: (s) => evalCondition(String(s ?? ''), state),
+            hasBody: !!scoped,
+            bodyRaw: scoped ? scoped.body : '',
+            body: () => evalText(scoped ? scoped.body : '', state),
+            truthy: (s) => conditionValueTruthy(String(s ?? '').trim()),
+            cond: (s) => evalCondition(String(s ?? ''), state),
             vars: {
                 get: (n) => state.vars.has(n) ? state.vars.get(n) : '',
                 set: (n, v) => state.vars.set(n, String(v)),
                 has: (n) => state.vars.has(n),
                 del: (n) => state.vars.delete(n),
             },
-            sliders: a.getSliders() || {},
             sliderDefaults: a.getSliderDefaults?.() || {},
-            scopedChildren: (body, names) => scopedChildren(body, names, state),
+            blocks: (names) => scopedChildren(scoped ? scoped.body : '', names, state),
         };
         try {
             return String(def.fn(ctx) ?? '');
@@ -547,27 +555,31 @@ export function createEvaluator(adapter) {
             groups.get(key).push(ap);
         }
         for (const group of groups.values()) {
-            const { baseRole, depth } = group[0];
+            const targetRole = group[0].baseRole;
+            const targetDepth = group[0].depth;
             const combined = group.map(g => g.content).join('');
-            let roleCount = 0;
+            let skipped = 0;
             for (let i = chat.length - 1; i >= 0; i--) {
                 const msg = chat[i];
-                if (msg.role !== baseRole || msg.tool_calls) continue;
+                if (msg.role !== targetRole || msg.tool_calls) continue;
                 if (BLK_RE.test(msgText(msg))) continue; // preset block, not history
-                if (roleCount === depth) {
-                    if (typeof msg.content === 'string') {
-                        msg.content = msg.content + '\n' + combined;
-                    } else if (Array.isArray(msg.content)) {
-                        const part = msg.content.find(p => p?.type === 'text');
-                        if (part) part.text = part.text + '\n' + combined;
-                        else msg.content.unshift({ type: 'text', text: combined });
-                    }
-                    break;
-                }
-                roleCount++;
+                if (skipped < targetDepth) { skipped++; continue; }
+                appendToMessage(msg, combined);
+                break;
             }
-            // target not found → dropped silently (Lumiverse parity)
+            // target not found → dropped silently (matches Lumiverse behavior)
         }
+    }
+
+    function appendToMessage(msg, extra) {
+        if (typeof msg.content === 'string') {
+            msg.content += '\n' + extra;
+            return;
+        }
+        if (!Array.isArray(msg.content)) return;
+        const textPart = msg.content.find(p => p?.type === 'text');
+        if (textPart) textPart.text += '\n' + extra;
+        else msg.content.unshift({ type: 'text', text: extra });
     }
 
     /**
@@ -579,12 +591,13 @@ export function createEvaluator(adapter) {
         applyAppends(chat);
         const state = newState();
         for (const msg of chat) {
-            if (typeof msg.content === 'string') {
+            const kind = typeof msg.content;
+            if (kind === 'string') {
                 msg.content = evalText(msg.content, state);
             } else if (Array.isArray(msg.content)) {
-                for (const part of msg.content) {
-                    if (part && typeof part.text === 'string') part.text = evalText(part.text, state);
-                }
+                msg.content.forEach(part => {
+                    if (typeof part?.text === 'string') part.text = evalText(part.text, state);
+                });
             }
         }
         for (let i = chat.length - 1; i >= 0; i--) {

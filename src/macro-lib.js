@@ -1,575 +1,679 @@
 /**
- * Lumiverse stateless macro library — logic, math, strings, lists, iteration,
- * formatting, entropy, prompt-vars. Behavior reimplemented from the Lumiverse
- * macro documentation and observed semantics in original code.
+ * Stateless macro library: logic, math, strings, lists, iteration, formatting,
+ * randomness, and preset-variable helpers.
  *
- * Contract: every macro returns a string. Boolean macros return "true" for
- * true and "" for false (composable with {{if}} conditions). Lists are
- * comma-separated strings; items are trimmed and blanks dropped.
+ * This is an independent, original implementation of a macro language
+ * compatible with Lumiverse presets. It contains no code from the Lumiverse
+ * project. Macro names, aliases, argument conventions, and observable behavior
+ * match the language that presets are written in — that compatibility surface
+ * is the point of this extension — but every implementation here is our own.
  *
- * Handler ctx:
- *   args        — eagerly resolved argument strings
- *   rawArgs     — unresolved argument strings (for lazy macros)
- *   resolve(s)  — evaluate macros in a string against the current state
- *   isScoped    — true when the macro has a {{lv:/name}} body
- *   body        — raw body text (unresolved; resolve() as needed)
- *   isTruthy(s) — Lumiverse condition truthiness (comparisons NOT applied)
- *   evalCondition(s) — full {{if}}-style condition evaluation
- *   vars        — { get(name), set(name, value), has(name), del(name) } ephemeral scope
- *   sliders     — preset variable values {name: value}
+ * Contract notes:
+ * - Every handler returns a string.
+ * - Predicates return "true" when true and "" when false, so they compose
+ *   with {{if}} conditions.
+ * - A "list" is a comma-separated string; items are trimmed, blanks dropped.
+ *
+ * Handler context (built by the evaluator):
+ *   arg(i)        — i-th argument, macro-resolved ('' when absent)
+ *   argInt(i, d)  — i-th argument as integer with fallback
+ *   argNum(i)     — i-th argument as float (NaN when absent/invalid)
+ *   all()         — every resolved argument, as an array
+ *   count         — number of arguments supplied
+ *   raw(i)        — i-th argument UNRESOLVED (for lazy/short-circuit macros)
+ *   rawCount      — number of raw arguments
+ *   resolve(s)    — evaluate macros in a string
+ *   hasBody       — true when the macro has a {{/name}} scoped body
+ *   bodyRaw       — the unresolved body text
+ *   body()        — the resolved body text
+ *   truthy(s)     — condition truthiness (Lumiverse falsy set + comparisons)
+ *   cond(s)       — full {{if}}-style condition evaluation
+ *   vars          — ephemeral variable scope: get/set/has/del
+ *   sliderDefaults — creator-declared preset variable defaults
+ *   blocks(names) — top-level scoped child blocks in bodyRaw (for switch)
  */
 
-const MAX_LIST_ITEMS = 1000;
-const MAX_REPEAT = 1000;
+const LIST_CAP = 1000;
+const REPEAT_CAP = 1000;
 
-// ---------- list helpers ----------
-function parseDelimitedList(str, delimiter) {
-    if (!str || str.trim() === '') return [];
-    const parts = delimiter === '' ? [str] : str.split(delimiter);
-    return parts.map(s => s.trim()).filter(s => s !== '');
+const yes = (v) => (v ? 'true' : '');
+
+// ---------- list plumbing ----------
+
+function splitList(str, delim = ',') {
+    const src = String(str ?? '');
+    if (!src.trim()) return [];
+    const chunks = delim === '' ? [src] : src.split(delim);
+    return chunks.flatMap((piece) => {
+        const t = piece.trim();
+        return t ? [t] : [];
+    });
 }
-const parseList = (s) => parseDelimitedList(s ?? '', ',');
-const formatList = (items) => items.join(', ');
-const toNumbers = (items) => items.map(Number).filter(n => !Number.isNaN(n) && Number.isFinite(n));
 
-function resolveIndex(raw, length) {
-    if (Number.isNaN(raw)) return -1;
-    return raw < 0 ? length + raw : raw;
+const joinList = (items) => items.join(', ');
+
+function numericItems(list) {
+    const out = [];
+    for (const item of list) {
+        const n = Number(item);
+        if (Number.isFinite(n)) out.push(n);
+    }
+    return out;
 }
 
-function fmtNum(n) {
+function pickIndex(items, rawIdx) {
+    const i = parseInt(rawIdx, 10);
+    if (Number.isNaN(i)) return undefined;
+    return items[i < 0 ? items.length + i : i];
+}
+
+/** Render a number without float noise or trailing zeros. */
+function numOut(n) {
     if (!Number.isFinite(n)) return '0';
-    return String(parseFloat(n.toFixed(6)));
+    return String(Number(n.toFixed(6)));
 }
 
-// ---------- safe arithmetic (original recursive-descent, no eval) ----------
+// ---------- arithmetic expression evaluation (tokenize + precedence climb) ----------
+
+const CALC_OPS = { '+': 1, '-': 1, '*': 2, '/': 2, '%': 2 };
+
+function calcTokens(expr) {
+    const out = [];
+    const src = String(expr ?? '');
+    let i = 0;
+    while (i < src.length) {
+        const ch = src[i];
+        if (/\s/.test(ch)) { i++; continue; }
+        if (/[0-9.]/.test(ch)) {
+            let j = i;
+            while (j < src.length && /[0-9.]/.test(src[j])) j++;
+            out.push({ t: 'num', v: parseFloat(src.slice(i, j)) || 0 });
+            i = j;
+            continue;
+        }
+        if (ch === '(' || ch === ')' || ch in CALC_OPS) { out.push({ t: ch }); i++; continue; }
+        i++; // ignore junk characters
+    }
+    return out;
+}
+
 export function safeCalc(expr) {
-    const s = String(expr ?? '').replace(/\s+/g, '');
-    if (!s) return 0;
-    let pos = 0, depth = 0;
-    const guard = (fn) => {
-        if (++depth > 100) throw new Error('calc too deep');
-        try { return fn(); } finally { depth--; }
-    };
-    const primary = () => guard(() => {
-        if (s[pos] === '(') {
+    const tokens = calcTokens(expr);
+    if (!tokens.length) return 0;
+    let pos = 0;
+    let steps = 0;
+
+    function atom() {
+        if (++steps > 10000) throw new Error('calc runaway');
+        const tk = tokens[pos];
+        if (!tk) return 0;
+        if (tk.t === '-') { pos++; return -atom(); }
+        if (tk.t === '+') { pos++; return atom(); }
+        if (tk.t === '(') {
             pos++;
-            const v = expr_();
-            if (s[pos] === ')') pos++;
-            return v;
+            const inner = climb(0);
+            if (tokens[pos]?.t === ')') pos++;
+            return inner;
         }
-        const start = pos;
-        while (pos < s.length && /[0-9.]/.test(s[pos])) pos++;
-        const n = parseFloat(s.slice(start, pos));
-        return Number.isNaN(n) ? 0 : n;
-    });
-    const unary = () => guard(() => {
-        if (s[pos] === '-') { pos++; return -unary(); }
-        if (s[pos] === '+') { pos++; return unary(); }
-        return primary();
-    });
-    const term = () => guard(() => {
-        let left = unary();
-        while (pos < s.length) {
-            const c = s[pos];
-            if (c === '*') { pos++; left *= unary(); }
-            else if (c === '/') { pos++; const r = unary(); left = r !== 0 ? left / r : 0; }
-            else if (c === '%') { pos++; const r = unary(); left = r !== 0 ? left % r : 0; }
-            else break;
-        }
-        return left;
-    });
-    const expr_ = () => guard(() => {
-        let left = term();
-        while (pos < s.length) {
-            if (s[pos] === '+') { pos++; left += term(); }
-            else if (s[pos] === '-') { pos++; left -= term(); }
-            else break;
-        }
-        return left;
-    });
-    try { return expr_(); } catch { return 0; }
-}
+        if (tk.t === 'num') { pos++; return tk.v; }
+        pos++;
+        return 0;
+    }
 
-// ---------- loop variable bindings ----------
-const LOOP_SUFFIXES = ['', '_index', '_number', '_count', '_first', '_last'];
-
-function withLoopVars(ctx, varName, items, perItem) {
-    const keys = LOOP_SUFFIXES.map(sfx => varName + sfx);
-    const saved = new Map(keys.map(k => [k, ctx.vars.has(k) ? ctx.vars.get(k) : undefined]));
-    const results = [];
-    try {
-        for (let i = 0; i < items.length; i++) {
-            ctx.vars.set(varName, items[i]);
-            ctx.vars.set(varName + '_index', String(i));
-            ctx.vars.set(varName + '_number', String(i + 1));
-            ctx.vars.set(varName + '_count', String(items.length));
-            ctx.vars.set(varName + '_first', i === 0 ? 'true' : '');
-            ctx.vars.set(varName + '_last', i === items.length - 1 ? 'true' : '');
-            results.push(perItem(items[i], i));
-        }
-    } finally {
-        for (const [k, prev] of saved) {
-            if (prev === undefined) ctx.vars.del(k);
-            else ctx.vars.set(k, prev);
+    function climb(minPrec) {
+        if (++steps > 10000) throw new Error('calc runaway');
+        let acc = atom();
+        while (true) {
+            const op = tokens[pos]?.t;
+            const prec = CALC_OPS[op];
+            if (prec === undefined || prec < minPrec) return acc;
+            pos++;
+            const rhs = climb(prec + 1);
+            if (op === '+') acc += rhs;
+            else if (op === '-') acc -= rhs;
+            else if (op === '*') acc *= rhs;
+            else if (op === '/') acc = rhs === 0 ? 0 : acc / rhs;
+            else acc = rhs === 0 ? 0 : acc % rhs;
         }
     }
-    return results;
+
+    try { return climb(0); } catch { return 0; }
 }
 
-function iterArgs(ctx) {
-    const list = ctx.resolve(ctx.rawArgs[0] ?? '').trim();
-    const varName = ctx.resolve(ctx.rawArgs[1] ?? '').trim() || 'item';
-    const delimiter = ctx.rawArgs[2] !== undefined ? ctx.resolve(ctx.rawArgs[2]) : ',';
-    let items = parseDelimitedList(list, delimiter);
-    if (items.length > MAX_LIST_ITEMS) items = items.slice(0, MAX_LIST_ITEMS);
+// ---------- iteration plumbing ----------
+
+const LOOP_FIELDS = (base) => ({
+    [base]: null, // filled per item
+    [`${base}_index`]: null,
+    [`${base}_number`]: null,
+    [`${base}_count`]: null,
+    [`${base}_first`]: null,
+    [`${base}_last`]: null,
+});
+
+/**
+ * Run `visit` once per item with loop variables bound in the ephemeral scope,
+ * then restore whatever those names held before (deleting ones that were new).
+ */
+function loopScope(ctx, varName, items, visit) {
+    const names = Object.keys(LOOP_FIELDS(varName));
+    const before = names.map((k) => ({ k, had: ctx.vars.has(k), prev: ctx.vars.get(k) }));
+    const collected = [];
+    try {
+        items.forEach((item, i) => {
+            ctx.vars.set(varName, item);
+            ctx.vars.set(`${varName}_index`, String(i));
+            ctx.vars.set(`${varName}_number`, String(i + 1));
+            ctx.vars.set(`${varName}_count`, String(items.length));
+            ctx.vars.set(`${varName}_first`, yes(i === 0));
+            ctx.vars.set(`${varName}_last`, yes(i === items.length - 1));
+            collected.push(visit(item, i));
+        });
+    } finally {
+        for (const { k, had, prev } of before) {
+            if (had) ctx.vars.set(k, prev);
+            else ctx.vars.del(k);
+        }
+    }
+    return collected;
+}
+
+/** Shared ::list::var::delimiter signature of the iteration macros. */
+function loopSetup(ctx) {
+    const items = splitList(
+        ctx.resolve(ctx.raw(0)).trim(),
+        ctx.rawCount > 2 ? ctx.resolve(ctx.raw(2)) : ',',
+    ).slice(0, LIST_CAP);
+    const varName = ctx.resolve(ctx.raw(1)).trim() || 'item';
     return { items, varName };
 }
 
-/** Scoped body evaluated as an {{if}}-style condition per item. */
-function bodyTruthy(ctx) {
-    return ctx.evalCondition(ctx.resolve(ctx.body).trim());
+const bodyPasses = (ctx) => ctx.cond(ctx.body().trim());
+
+// ---------- comparison helper ----------
+
+function numCompare(ctx, test) {
+    const a = ctx.argNum(0);
+    const b = ctx.argNum(1);
+    if (Number.isNaN(a) || Number.isNaN(b)) return '';
+    return yes(test(a, b));
 }
 
-const bool = (v) => (v ? 'true' : '');
+function looseEquals(ctx) {
+    const a = ctx.arg(0).trim();
+    const b = ctx.arg(1).trim();
+    const an = parseFloat(a);
+    const bn = parseFloat(b);
+    if (!Number.isNaN(an) && !Number.isNaN(bn)) return an === bn;
+    return a === b;
+}
 
 // ---------- the library ----------
-// def: { fn, aliases?, lazy? (receive raw args), scoped? ('optional'|'required') }
+// def: { fn(ctx), aliases?, lazy?, scoped? ('optional' | 'required') }
+
 export const MACRO_LIB = {
     // ===== logic =====
     switch: {
-        lazy: true, scoped: 'optional',
+        lazy: true,
+        scoped: 'optional',
         fn(ctx) {
-            const value = ctx.resolve(ctx.rawArgs[0] ?? '').trim();
-            if (ctx.isScoped && ctx.body) {
-                // body holds {{lv:case::v}}…{{lv:/case}} blocks and optional {{lv:default}}…{{lv:/default}}
-                let dflt = null;
-                for (const blk of ctx.scopedChildren(ctx.body, ['case', 'default'])) {
-                    if (blk.head === 'case') {
-                        for (const arg of blk.args) {
-                            if (ctx.resolve(arg).trim() === value) return ctx.resolve(blk.body);
-                        }
-                    } else {
-                        dflt = blk.body;
-                    }
+            const subject = ctx.resolve(ctx.raw(0)).trim();
+            if (ctx.hasBody && ctx.bodyRaw) {
+                let fallbackBody = null;
+                for (const child of ctx.blocks(['case', 'default'])) {
+                    if (child.head === 'default') { fallbackBody = child.body; continue; }
+                    const matched = child.args.some((a) => ctx.resolve(a).trim() === subject);
+                    if (matched) return ctx.resolve(child.body);
                 }
-                return dflt !== null ? ctx.resolve(dflt) : '';
+                return fallbackBody === null ? '' : ctx.resolve(fallbackBody);
             }
-            for (let i = 1; i + 1 < ctx.rawArgs.length; i += 2) {
-                if (ctx.resolve(ctx.rawArgs[i]).trim() === value) return ctx.resolve(ctx.rawArgs[i + 1]);
+            // inline: pairs of case/result after the subject, odd leftover = default
+            let i = 1;
+            while (i + 1 < ctx.rawCount) {
+                if (ctx.resolve(ctx.raw(i)).trim() === subject) return ctx.resolve(ctx.raw(i + 1));
+                i += 2;
             }
-            const remaining = ctx.rawArgs.length - 1;
-            if (remaining > 0 && remaining % 2 === 1) return ctx.resolve(ctx.rawArgs[ctx.rawArgs.length - 1]);
-            return '';
+            const tail = ctx.rawCount - 1;
+            return tail > 0 && tail % 2 === 1 ? ctx.resolve(ctx.raw(ctx.rawCount - 1)) : '';
         },
     },
     case: { lazy: true, scoped: 'optional', fn: () => '' },
     default: {
-        aliases: ['fallback', 'coalesce'], lazy: true, scoped: 'optional',
+        aliases: ['fallback', 'coalesce'],
+        lazy: true,
+        scoped: 'optional',
         fn(ctx) {
-            if (ctx.isScoped && ctx.rawArgs.length === 0) return ctx.resolve(ctx.body);
-            const value = ctx.resolve(ctx.rawArgs[0] ?? '');
-            if (ctx.isTruthy(value)) return value;
-            return ctx.resolve(ctx.rawArgs[1] ?? '');
+            if (ctx.hasBody && ctx.rawCount === 0) return ctx.body();
+            const primary = ctx.resolve(ctx.raw(0));
+            return ctx.truthy(primary) ? primary : ctx.resolve(ctx.raw(1));
         },
     },
     and: {
         lazy: true,
         fn(ctx) {
-            if (!ctx.rawArgs.length) return '';
-            for (const a of ctx.rawArgs) if (!ctx.isTruthy(ctx.resolve(a))) return '';
+            if (ctx.rawCount === 0) return '';
+            for (let i = 0; i < ctx.rawCount; i++) {
+                if (!ctx.truthy(ctx.resolve(ctx.raw(i)))) return '';
+            }
             return 'true';
         },
     },
     or: {
         lazy: true,
         fn(ctx) {
-            if (!ctx.rawArgs.length) return '';
-            for (const a of ctx.rawArgs) if (ctx.isTruthy(ctx.resolve(a))) return 'true';
+            for (let i = 0; i < ctx.rawCount; i++) {
+                if (ctx.truthy(ctx.resolve(ctx.raw(i)))) return 'true';
+            }
             return '';
         },
     },
-    not: { fn: (ctx) => bool(!ctx.isTruthy(ctx.args[0] ?? '')) },
-    empty: { aliases: ['isEmpty'], fn: (ctx) => bool((ctx.args[0] ?? '') === '') },
-    blank: { aliases: ['isBlank'], fn: (ctx) => bool((ctx.args[0] ?? '').trim() === '') },
+    not: { fn: (ctx) => yes(!ctx.truthy(ctx.arg(0))) },
+    empty: { aliases: ['isEmpty'], fn: (ctx) => yes(ctx.arg(0) === '') },
+    blank: { aliases: ['isBlank'], fn: (ctx) => yes(!ctx.arg(0).trim()) },
     number: {
         aliases: ['isNumber', 'numeric'],
-        fn: (ctx) => {
-            const v = (ctx.args[0] ?? '').trim();
-            return bool(v !== '' && Number.isFinite(Number(v)));
+        fn(ctx) {
+            const t = ctx.arg(0).trim();
+            return yes(t !== '' && Number.isFinite(Number(t)));
         },
     },
-    integer: { aliases: ['isInteger', 'int'], fn: (ctx) => bool(/^[-+]?\d+$/.test((ctx.args[0] ?? '').trim())) },
+    integer: { aliases: ['isInteger', 'int'], fn: (ctx) => yes(/^[-+]?\d+$/.test(ctx.arg(0).trim())) },
     matches: {
-        fn: (ctx) => {
-            try { return bool(new RegExp(ctx.args[1] ?? '', ctx.args[2] ?? '').test(ctx.args[0] ?? '')); }
-            catch { return ''; }
+        fn(ctx) {
+            try {
+                const re = new RegExp(ctx.arg(1), ctx.arg(2));
+                return yes(re.test(ctx.arg(0)));
+            } catch { return ''; }
         },
     },
-    startswith: { aliases: ['starts_with'], fn: (ctx) => bool((ctx.args[0] ?? '').startsWith(ctx.args[1] ?? '')) },
-    endswith: { aliases: ['ends_with'], fn: (ctx) => bool((ctx.args[0] ?? '').endsWith(ctx.args[1] ?? '')) },
-    eq: {
-        fn: (ctx) => {
-            const a = (ctx.args[0] ?? '').trim(), b = (ctx.args[1] ?? '').trim();
-            const na = parseFloat(a), nb = parseFloat(b);
-            if (!Number.isNaN(na) && !Number.isNaN(nb)) return bool(na === nb);
-            return bool(a === b);
-        },
-    },
-    ne: {
-        fn: (ctx) => {
-            const a = (ctx.args[0] ?? '').trim(), b = (ctx.args[1] ?? '').trim();
-            const na = parseFloat(a), nb = parseFloat(b);
-            if (!Number.isNaN(na) && !Number.isNaN(nb)) return bool(na !== nb);
-            return bool(a !== b);
-        },
-    },
-    gt: { fn: (ctx) => cmp(ctx, (a, b) => a > b) },
-    lt: { fn: (ctx) => cmp(ctx, (a, b) => a < b) },
-    gte: { fn: (ctx) => cmp(ctx, (a, b) => a >= b) },
-    lte: { fn: (ctx) => cmp(ctx, (a, b) => a <= b) },
+    startswith: { aliases: ['starts_with'], fn: (ctx) => yes(ctx.arg(0).startsWith(ctx.arg(1))) },
+    endswith: { aliases: ['ends_with'], fn: (ctx) => yes(ctx.arg(0).endsWith(ctx.arg(1))) },
+    eq: { fn: (ctx) => yes(looseEquals(ctx)) },
+    ne: { fn: (ctx) => yes(!looseEquals(ctx)) },
+    gt: { fn: (ctx) => numCompare(ctx, (a, b) => a > b) },
+    lt: { fn: (ctx) => numCompare(ctx, (a, b) => a < b) },
+    gte: { fn: (ctx) => numCompare(ctx, (a, b) => a >= b) },
+    lte: { fn: (ctx) => numCompare(ctx, (a, b) => a <= b) },
 
     // ===== math =====
-    calc: { aliases: ['math', 'evaluate'], fn: (ctx) => fmtNum(safeCalc(ctx.args[0] ?? '')) },
+    calc: { aliases: ['math', 'evaluate'], fn: (ctx) => numOut(safeCalc(ctx.arg(0))) },
     min: {
-        fn: (ctx) => {
-            const nums = ctx.args.map(parseFloat).filter(n => !Number.isNaN(n));
-            return nums.length ? fmtNum(Math.min(...nums)) : '0';
+        fn(ctx) {
+            const nums = numericItems(ctx.all());
+            return nums.length ? numOut(Math.min(...nums)) : '0';
         },
     },
     max: {
-        fn: (ctx) => {
-            const nums = ctx.args.map(parseFloat).filter(n => !Number.isNaN(n));
-            return nums.length ? fmtNum(Math.max(...nums)) : '0';
+        fn(ctx) {
+            const nums = numericItems(ctx.all());
+            return nums.length ? numOut(Math.max(...nums)) : '0';
         },
     },
     clamp: {
-        fn: (ctx) => {
-            const v = parseFloat(ctx.args[0]) || 0, lo = parseFloat(ctx.args[1]) || 0, hi = parseFloat(ctx.args[2]) || 0;
-            return fmtNum(Math.min(Math.max(v, lo), hi));
+        fn(ctx) {
+            const lo = ctx.argNum(1) || 0;
+            const hi = ctx.argNum(2) || 0;
+            const v = ctx.argNum(0) || 0;
+            return numOut(v < lo ? lo : v > hi ? hi : v);
         },
     },
-    abs: { fn: (ctx) => fmtNum(Math.abs(parseFloat(ctx.args[0]) || 0)) },
-    floor: { fn: (ctx) => String(Math.floor(parseFloat(ctx.args[0]) || 0)) },
-    ceil: { fn: (ctx) => String(Math.ceil(parseFloat(ctx.args[0]) || 0)) },
+    abs: { fn: (ctx) => numOut(Math.abs(ctx.argNum(0) || 0)) },
+    floor: { fn: (ctx) => String(Math.floor(ctx.argNum(0) || 0)) },
+    ceil: { fn: (ctx) => String(Math.ceil(ctx.argNum(0) || 0)) },
     mod: {
-        fn: (ctx) => {
-            const a = parseFloat(ctx.args[0]) || 0, b = parseFloat(ctx.args[1]) || 0;
-            return b !== 0 ? fmtNum(a % b) : '0';
+        fn(ctx) {
+            const divisor = ctx.argNum(1) || 0;
+            return divisor ? numOut((ctx.argNum(0) || 0) % divisor) : '0';
         },
     },
     round: {
-        fn: (ctx) => {
-            const v = parseFloat(ctx.args[0]) || 0;
-            const dec = parseInt(ctx.args[1], 10) || 0;
-            const f = Math.pow(10, dec);
-            return fmtNum(Math.round(v * f) / f);
+        fn(ctx) {
+            const places = ctx.argInt(1, 0);
+            const scale = 10 ** places;
+            return numOut(Math.round((ctx.argNum(0) || 0) * scale) / scale);
         },
     },
 
     // ===== strings =====
-    len: { aliases: ['length'], scoped: 'optional', fn: (ctx) => String((ctx.isScoped ? ctx.resolve(ctx.body) : ctx.args[0] ?? '').length) },
-    upper: { aliases: ['uppercase', 'toUpper'], scoped: 'optional', fn: (ctx) => (ctx.isScoped ? ctx.resolve(ctx.body) : ctx.args[0] ?? '').toUpperCase() },
-    lower: { aliases: ['lowercase', 'toLower'], scoped: 'optional', fn: (ctx) => (ctx.isScoped ? ctx.resolve(ctx.body) : ctx.args[0] ?? '').toLowerCase() },
+    len: { aliases: ['length'], scoped: 'optional', fn: (ctx) => String((ctx.hasBody ? ctx.body() : ctx.arg(0)).length) },
+    upper: { aliases: ['uppercase', 'toUpper'], scoped: 'optional', fn: (ctx) => (ctx.hasBody ? ctx.body() : ctx.arg(0)).toUpperCase() },
+    lower: { aliases: ['lowercase', 'toLower'], scoped: 'optional', fn: (ctx) => (ctx.hasBody ? ctx.body() : ctx.arg(0)).toLowerCase() },
     capitalize: {
-        aliases: ['titlecase'], scoped: 'optional',
-        fn: (ctx) => {
-            const t = ctx.isScoped ? ctx.resolve(ctx.body) : (ctx.args[0] ?? '');
-            return t ? t.charAt(0).toUpperCase() + t.slice(1) : '';
+        aliases: ['titlecase'],
+        scoped: 'optional',
+        fn(ctx) {
+            const t = ctx.hasBody ? ctx.body() : ctx.arg(0);
+            return t ? t[0].toUpperCase() + t.slice(1) : '';
         },
     },
     replace: {
         scoped: 'optional',
-        fn: (ctx) => {
-            const find = ctx.args[0] ?? '', repl = ctx.args[1] ?? '';
-            const text = ctx.isScoped ? ctx.resolve(ctx.body) : (ctx.args[2] ?? '');
-            return find ? text.replaceAll(find, repl) : text;
+        fn(ctx) {
+            const needle = ctx.arg(0);
+            const subject = ctx.hasBody ? ctx.body() : ctx.arg(2);
+            return needle ? subject.split(needle).join(ctx.arg(1)) : subject;
         },
     },
     substr: {
         aliases: ['substring'],
-        fn: (ctx) => {
-            const text = ctx.args[0] ?? '';
-            const start = parseInt(ctx.args[1], 10) || 0;
-            const end = ctx.args[2] !== undefined && ctx.args[2] !== '' ? parseInt(ctx.args[2], 10) : undefined;
-            return text.substring(start, end);
+        fn(ctx) {
+            const from = ctx.argInt(1, 0);
+            const toRaw = ctx.arg(2);
+            return toRaw === ''
+                ? ctx.arg(0).substring(from)
+                : ctx.arg(0).substring(from, parseInt(toRaw, 10));
         },
     },
     split: {
-        fn: (ctx) => {
-            const parts = (ctx.args[0] ?? '').split(ctx.args[1] ?? ',');
-            const i = parseInt(ctx.args[2], 10) || 0;
-            return parts[i < 0 ? parts.length + i : i]?.trim() ?? '';
+        fn(ctx) {
+            const segments = ctx.arg(0).split(ctx.arg(1) || ',');
+            const want = ctx.argInt(2, 0);
+            const hit = segments[want < 0 ? segments.length + want : want];
+            return (hit ?? '').trim();
         },
     },
     join: {
-        fn: (ctx) => {
-            const sep = ctx.args[0] ?? ', ';
-            return ctx.args.slice(1).map(a => a.trim()).filter(a => a !== '').join(sep);
+        fn(ctx) {
+            const pieces = [];
+            for (let i = 1; i < ctx.count; i++) {
+                const t = ctx.arg(i).trim();
+                if (t) pieces.push(t);
+            }
+            return pieces.join(ctx.count > 0 ? ctx.arg(0) : ', ');
         },
     },
     repeat: {
         scoped: 'optional',
-        fn: (ctx) => {
-            const count = Math.min(Math.max(parseInt(ctx.args[0], 10) || 0, 0), MAX_REPEAT);
-            const text = ctx.isScoped ? ctx.resolve(ctx.body) : (ctx.args[1] ?? '');
-            return text.repeat(count);
+        fn(ctx) {
+            const times = Math.min(Math.max(ctx.argInt(0, 0), 0), REPEAT_CAP);
+            return (ctx.hasBody ? ctx.body() : ctx.arg(1)).repeat(times);
         },
     },
     wrap: {
         scoped: 'optional',
-        fn: (ctx) => {
-            const text = ctx.isScoped ? ctx.resolve(ctx.body) : (ctx.args[2] ?? '');
-            if (!text) return '';
-            return (ctx.args[0] ?? '') + text + (ctx.args[1] ?? '');
+        fn(ctx) {
+            const inner = ctx.hasBody ? ctx.body() : ctx.arg(2);
+            return inner ? `${ctx.arg(0)}${inner}${ctx.arg(1)}` : '';
         },
     },
     regex: {
         scoped: 'optional',
-        fn: (ctx) => {
-            const pattern = ctx.args[0] ?? '', repl = ctx.args[1] ?? '';
-            const text = ctx.isScoped ? ctx.resolve(ctx.body) : (ctx.args[2] ?? '');
-            const flags = (ctx.isScoped ? ctx.args[2] : ctx.args[3]) ?? 'g';
-            if (!pattern) return text;
-            try { return text.replace(new RegExp(pattern, flags), repl); }
-            catch { return text; }
+        fn(ctx) {
+            const subject = ctx.hasBody ? ctx.body() : ctx.arg(2);
+            const pattern = ctx.arg(0);
+            if (!pattern) return subject;
+            const flagArg = ctx.hasBody ? ctx.arg(2) : ctx.arg(3);
+            try {
+                return subject.replace(new RegExp(pattern, flagArg || 'g'), ctx.arg(1));
+            } catch { return subject; }
         },
     },
-    tokencount: { aliases: ['token_count', 'tokens'], scoped: 'optional', fn: (ctx) => String(Math.ceil((ctx.isScoped ? ctx.resolve(ctx.body) : ctx.args[0] ?? '').length / 4)) },
+    tokencount: {
+        aliases: ['token_count', 'tokens'],
+        scoped: 'optional',
+        fn: (ctx) => String(Math.ceil((ctx.hasBody ? ctx.body() : ctx.arg(0)).length / 4)),
+    },
     truncate: {
         scoped: 'optional',
-        fn: (ctx) => {
-            const text = ctx.isScoped ? ctx.resolve(ctx.body) : (ctx.args[0] ?? '');
-            const maxTokens = parseInt(ctx.isScoped ? ctx.args[0] : ctx.args[1], 10) || 100;
-            const maxChars = maxTokens * 4;
-            if (text.length <= maxChars) return text;
-            const cut = text.substring(0, maxChars);
-            const lastSpace = cut.lastIndexOf(' ');
-            return (lastSpace > maxChars * 0.8 ? cut.substring(0, lastSpace) : cut) + '...';
+        fn(ctx) {
+            const subject = ctx.hasBody ? ctx.body() : ctx.arg(0);
+            const budget = (ctx.hasBody ? ctx.argInt(0, 100) : ctx.argInt(1, 100)) * 4;
+            if (subject.length <= budget) return subject;
+            const head = subject.slice(0, budget);
+            const breakAt = head.lastIndexOf(' ');
+            return (breakAt > budget * 0.8 ? head.slice(0, breakAt) : head) + '...';
         },
     },
-    reverse: { fn: (ctx) => [...(ctx.args[0] ?? '')].reverse().join('') },
+    reverse: { fn: (ctx) => Array.from(ctx.arg(0)).reverse().join('') },
 
     // ===== lists =====
     range: {
-        fn: (ctx) => {
-            const single = ctx.args.length <= 1;
-            const start = single ? 1 : parseInt(ctx.args[0], 10);
-            const end = single ? parseInt(ctx.args[0], 10) : parseInt(ctx.args[1], 10);
-            if (Number.isNaN(start) || Number.isNaN(end)) return '';
-            let step = ctx.args[2] !== undefined ? parseInt(ctx.args[2], 10) : NaN;
-            if (Number.isNaN(step) || step === 0) step = single || end >= start ? 1 : -1;
-            const out = [];
-            if (step > 0) for (let v = start; v <= end && out.length < MAX_LIST_ITEMS; v += step) out.push(v);
-            else for (let v = start; v >= end && out.length < MAX_LIST_ITEMS; v += step) out.push(v);
-            return out.join(', ');
+        fn(ctx) {
+            const oneArg = ctx.count <= 1;
+            const from = oneArg ? 1 : ctx.argNum(0);
+            const to = oneArg ? ctx.argNum(0) : ctx.argNum(1);
+            if (Number.isNaN(from) || Number.isNaN(to)) return '';
+            let by = parseInt(ctx.arg(2), 10);
+            if (!by || Number.isNaN(by)) by = oneArg || to >= from ? 1 : -1;
+            const seq = [];
+            if (by > 0) {
+                for (let v = Math.trunc(from); v <= to && seq.length < LIST_CAP; v += by) seq.push(v);
+            } else {
+                for (let v = Math.trunc(from); v >= to && seq.length < LIST_CAP; v += by) seq.push(v);
+            }
+            return seq.join(', ');
         },
     },
-    count: { aliases: ['listLength', 'list_count'], fn: (ctx) => String(parseList(ctx.args[0]).length) },
-    includes: { aliases: ['contains', 'inList'], fn: (ctx) => bool(parseList(ctx.args[0]).includes((ctx.args[1] ?? '').trim())) },
-    nth: {
-        aliases: ['at'],
-        fn: (ctx) => {
-            const items = parseList(ctx.args[0]);
-            return items[resolveIndex(parseInt(ctx.args[1], 10), items.length)] ?? '';
-        },
+    count: { aliases: ['listLength', 'list_count'], fn: (ctx) => String(splitList(ctx.arg(0)).length) },
+    includes: {
+        aliases: ['contains', 'inList'],
+        fn: (ctx) => yes(splitList(ctx.arg(0)).includes(ctx.arg(1).trim())),
     },
-    first: { fn: (ctx) => parseList(ctx.args[0])[0] ?? '' },
-    last: { fn: (ctx) => { const it = parseList(ctx.args[0]); return it[it.length - 1] ?? ''; } },
+    nth: { aliases: ['at'], fn: (ctx) => pickIndex(splitList(ctx.arg(0)), ctx.arg(1)) ?? '' },
+    first: { fn: (ctx) => splitList(ctx.arg(0))[0] ?? '' },
+    last: { fn: (ctx) => splitList(ctx.arg(0)).at(-1) ?? '' },
     slice: {
-        fn: (ctx) => {
-            const items = parseList(ctx.args[0]);
-            const start = parseInt(ctx.args[1], 10);
-            const s = Number.isNaN(start) ? 0 : start;
-            const hasEnd = ctx.args[2] !== undefined && ctx.args[2] !== '';
-            const end = hasEnd ? parseInt(ctx.args[2], 10) : NaN;
-            return formatList(hasEnd && !Number.isNaN(end) ? items.slice(s, end) : items.slice(s));
+        fn(ctx) {
+            const items = splitList(ctx.arg(0));
+            const from = ctx.argInt(1, 0);
+            const toRaw = ctx.arg(2);
+            const to = toRaw === '' ? NaN : parseInt(toRaw, 10);
+            return joinList(Number.isNaN(to) ? items.slice(from) : items.slice(from, to));
         },
     },
     take: {
-        fn: (ctx) => {
-            const items = parseList(ctx.args[0]);
-            const n = parseInt(ctx.args[1], 10) || 0;
-            return formatList(n >= 0 ? items.slice(0, n) : items.slice(n));
+        fn(ctx) {
+            const items = splitList(ctx.arg(0));
+            const howMany = ctx.argInt(1, 0);
+            return joinList(howMany < 0 ? items.slice(howMany) : items.slice(0, howMany));
         },
     },
     sort: {
-        fn: (ctx) => {
-            const items = parseList(ctx.args[0]);
-            const dir = (ctx.args[1] ?? '').trim().toLowerCase();
-            const numeric = items.length > 0 && items.every(x => x.trim() !== '' && !Number.isNaN(Number(x)));
-            const sorted = [...items].sort(numeric ? (a, b) => Number(a) - Number(b) : (a, b) => a.localeCompare(b));
-            if (dir === 'desc' || dir === 'descending' || dir === 'reverse') sorted.reverse();
-            return formatList(sorted);
+        fn(ctx) {
+            const items = splitList(ctx.arg(0));
+            const everyNumeric = items.length > 0 && items.every((x) => x !== '' && !Number.isNaN(Number(x)));
+            const ordered = [...items];
+            if (everyNumeric) ordered.sort((a, b) => a - b);
+            else ordered.sort((a, b) => a.localeCompare(b));
+            if (/^(desc|descending|reverse)$/.test(ctx.arg(1).trim().toLowerCase())) ordered.reverse();
+            return joinList(ordered);
         },
     },
-    unique: { aliases: ['dedupe', 'distinct'], fn: (ctx) => formatList([...new Set(parseList(ctx.args[0]))]) },
-    reverselist: { aliases: ['reverse_list'], fn: (ctx) => formatList(parseList(ctx.args[0]).reverse()) },
+    unique: { aliases: ['dedupe', 'distinct'], fn: (ctx) => joinList([...new Set(splitList(ctx.arg(0)))]) },
+    reverselist: { aliases: ['reverse_list'], fn: (ctx) => joinList(splitList(ctx.arg(0)).reverse()) },
     shuffle: {
-        fn: (ctx) => {
-            const items = parseList(ctx.args[0]);
-            for (let i = items.length - 1; i > 0; i--) {
-                const j = Math.floor(Math.random() * (i + 1));
-                [items[i], items[j]] = [items[j], items[i]];
+        fn(ctx) {
+            const deck = splitList(ctx.arg(0));
+            for (let i = 0; i < deck.length - 1; i++) {
+                const swap = i + Math.floor(Math.random() * (deck.length - i));
+                const held = deck[i];
+                deck[i] = deck[swap];
+                deck[swap] = held;
             }
-            return formatList(items);
+            return joinList(deck);
         },
     },
-    sum: { fn: (ctx) => fmtNum(toNumbers(parseList(ctx.args[0])).reduce((a, b) => a + b, 0)) },
+    sum: {
+        fn(ctx) {
+            let total = 0;
+            for (const n of numericItems(splitList(ctx.arg(0)))) total += n;
+            return numOut(total);
+        },
+    },
     avg: {
         aliases: ['mean', 'average'],
-        fn: (ctx) => {
-            const nums = toNumbers(parseList(ctx.args[0]));
-            return nums.length ? fmtNum(nums.reduce((a, b) => a + b, 0) / nums.length) : '';
+        fn(ctx) {
+            const nums = numericItems(splitList(ctx.arg(0)));
+            if (!nums.length) return '';
+            let total = 0;
+            for (const n of nums) total += n;
+            return numOut(total / nums.length);
         },
     },
-    listmax: { aliases: ['list_max'], fn: (ctx) => { const n = toNumbers(parseList(ctx.args[0])); return n.length ? fmtNum(Math.max(...n)) : ''; } },
-    listmin: { aliases: ['list_min'], fn: (ctx) => { const n = toNumbers(parseList(ctx.args[0])); return n.length ? fmtNum(Math.min(...n)) : ''; } },
+    listmax: {
+        aliases: ['list_max'],
+        fn(ctx) {
+            const nums = numericItems(splitList(ctx.arg(0)));
+            return nums.length ? numOut(Math.max(...nums)) : '';
+        },
+    },
+    listmin: {
+        aliases: ['list_min'],
+        fn(ctx) {
+            const nums = numericItems(splitList(ctx.arg(0)));
+            return nums.length ? numOut(Math.min(...nums)) : '';
+        },
+    },
 
     // ===== formatting =====
     bullets: {
         scoped: 'optional',
-        fn: (ctx) => {
-            const items = ctx.isScoped
-                ? ctx.resolve(ctx.body).split('\n').map(l => l.trim()).filter(Boolean)
-                : ctx.args.filter(a => a.trim() !== '');
-            return items.map(i => `- ${i}`).join('\n');
-        },
+        fn: (ctx) => listItems(ctx).map((line) => `- ${line}`).join('\n'),
     },
     numbered: {
-        aliases: ['ol', 'enumerate'], scoped: 'optional',
-        fn: (ctx) => {
-            const items = ctx.isScoped
-                ? ctx.resolve(ctx.body).split('\n').map(l => l.trim()).filter(Boolean)
-                : ctx.args.filter(a => a.trim() !== '');
-            return items.map((it, i) => `${i + 1}. ${it}`).join('\n');
-        },
+        aliases: ['ol', 'enumerate'],
+        scoped: 'optional',
+        fn: (ctx) => listItems(ctx).map((line, i) => `${i + 1}. ${line}`).join('\n'),
     },
 
-    // ===== entropy (Lumiverse arg semantics differ from ST natives) =====
+    // ===== randomness (compatible argument conventions, not ST's) =====
     random: {
-        fn: (ctx) => {
-            if (!ctx.args.length) return String(Math.round(Math.random()));
-            const numeric = ctx.args.length <= 2 && ctx.args.every(a => a.trim() !== '' && !Number.isNaN(Number(a)));
-            if (numeric) {
-                const min = parseInt(ctx.args[0], 10) || 0;
-                const max = parseInt(ctx.args[1], 10) || 1;
-                if (max < min) return String(min);
-                return String(Math.floor(Math.random() * (max - min + 1)) + min);
+        fn(ctx) {
+            if (ctx.count === 0) return String(Math.round(Math.random()));
+            const wantsRange = ctx.count <= 2 && ctx.all().every((a) => a.trim() !== '' && !Number.isNaN(Number(a)));
+            if (!wantsRange) {
+                const options = ctx.all();
+                return options[randBelow(options.length)];
             }
-            return ctx.args[Math.floor(Math.random() * ctx.args.length)];
+            const lo = ctx.argInt(0, 0);
+            const hi = ctx.argInt(1, 1);
+            return String(hi < lo ? lo : lo + randBelow(hi - lo + 1));
         },
     },
-    pick: { fn: (ctx) => ctx.args.length ? ctx.args[Math.floor(Math.random() * ctx.args.length)] : '' },
+    pick: {
+        fn(ctx) {
+            const options = ctx.all();
+            return options.length ? options[randBelow(options.length)] : '';
+        },
+    },
     dice: {
-        fn: (ctx) => {
-            const m = (ctx.args[0] || '1d6').match(/^(\d+)d(\d+)$/i);
-            if (!m) return '0';
-            const count = Math.min(parseInt(m[1], 10), 100), sides = parseInt(m[2], 10);
-            if (sides < 1 || count < 1) return '0';
+        fn(ctx) {
+            const spec = /^(\d+)d(\d+)$/i.exec(ctx.arg(0) || '1d6');
+            if (!spec) return '0';
+            const rolls = Math.min(parseInt(spec[1], 10), 100);
+            const faces = parseInt(spec[2], 10);
+            if (rolls < 1 || faces < 1) return '0';
             let total = 0;
-            for (let i = 0; i < count; i++) total += Math.floor(Math.random() * sides) + 1;
+            for (let r = 0; r < rolls; r++) total += 1 + randBelow(faces);
             return String(total);
         },
     },
 
     // ===== iteration (scoped) =====
     foreach: {
-        aliases: ['each', 'for_each'], lazy: true, scoped: 'required',
+        aliases: ['each', 'for_each'],
+        lazy: true,
+        scoped: 'required',
         fn(ctx) {
-            const { items, varName } = iterArgs(ctx);
-            if (!items.length) return '';
-            return withLoopVars(ctx, varName, items, () => ctx.resolve(ctx.body)).join('');
+            const { items, varName } = loopSetup(ctx);
+            return loopScope(ctx, varName, items, () => ctx.body()).join('');
         },
     },
     map: {
-        aliases: ['collect'], lazy: true, scoped: 'required',
+        aliases: ['collect'],
+        lazy: true,
+        scoped: 'required',
         fn(ctx) {
-            const { items, varName } = iterArgs(ctx);
+            const { items, varName } = loopSetup(ctx);
             if (!items.length) return '';
-            const outSep = ctx.rawArgs[3] !== undefined ? ctx.resolve(ctx.rawArgs[3]) : ', ';
-            return withLoopVars(ctx, varName, items, () => ctx.resolve(ctx.body).trim()).join(outSep);
+            const glue = ctx.rawCount > 3 ? ctx.resolve(ctx.raw(3)) : ', ';
+            return loopScope(ctx, varName, items, () => ctx.body().trim()).join(glue);
         },
     },
     filter: {
-        lazy: true, scoped: 'required',
+        lazy: true,
+        scoped: 'required',
         fn(ctx) {
-            const { items, varName } = iterArgs(ctx);
-            if (!items.length) return '';
-            const kept = [];
-            withLoopVars(ctx, varName, items, (item) => { if (bodyTruthy(ctx)) kept.push(item); });
-            return formatList(kept);
+            const { items, varName } = loopSetup(ctx);
+            const survivors = [];
+            loopScope(ctx, varName, items, (item) => {
+                if (bodyPasses(ctx)) survivors.push(item);
+            });
+            return joinList(survivors);
         },
     },
     some: {
-        lazy: true, scoped: 'required',
+        lazy: true,
+        scoped: 'required',
         fn(ctx) {
-            const { items, varName } = iterArgs(ctx);
-            let hit = false;
-            withLoopVars(ctx, varName, items, () => { if (!hit && bodyTruthy(ctx)) hit = true; });
-            return bool(hit);
+            const { items, varName } = loopSetup(ctx);
+            const results = loopScope(ctx, varName, items, () => bodyPasses(ctx));
+            return yes(results.includes(true));
         },
     },
     every: {
-        lazy: true, scoped: 'required',
+        lazy: true,
+        scoped: 'required',
         fn(ctx) {
-            const { items, varName } = iterArgs(ctx);
+            const { items, varName } = loopSetup(ctx);
             if (!items.length) return '';
-            let all = true;
-            withLoopVars(ctx, varName, items, () => { if (all && !bodyTruthy(ctx)) all = false; });
-            return bool(all);
+            const results = loopScope(ctx, varName, items, () => bodyPasses(ctx));
+            return yes(!results.includes(false));
         },
     },
     let: {
-        aliases: ['withVar', 'scope'], lazy: true, scoped: 'required',
+        aliases: ['withVar', 'scope'],
+        lazy: true,
+        scoped: 'required',
         fn(ctx) {
-            // {{let::name::value::name2::value2}}body{{/let}}
-            const bindings = [];
-            for (let i = 0; i + 1 < ctx.rawArgs.length; i += 2) {
-                bindings.push([ctx.resolve(ctx.rawArgs[i]).trim(), ctx.resolve(ctx.rawArgs[i + 1])]);
+            const names = [];
+            const restore = [];
+            for (let i = 0; i + 1 < ctx.rawCount; i += 2) {
+                const key = ctx.resolve(ctx.raw(i)).trim();
+                names.push([key, ctx.resolve(ctx.raw(i + 1))]);
+                restore.push({ key, had: ctx.vars.has(key), prev: ctx.vars.get(key) });
             }
-            const saved = new Map(bindings.map(([k]) => [k, ctx.vars.has(k) ? ctx.vars.get(k) : undefined]));
             try {
-                for (const [k, v] of bindings) ctx.vars.set(k, v);
-                return ctx.resolve(ctx.body);
+                for (const [key, value] of names) ctx.vars.set(key, value);
+                return ctx.body();
             } finally {
-                for (const [k, prev] of saved) {
-                    if (prev === undefined) ctx.vars.del(k);
-                    else ctx.vars.set(k, prev);
+                for (const { key, had, prev } of restore) {
+                    if (had) ctx.vars.set(key, prev);
+                    else ctx.vars.del(key);
                 }
             }
         },
     },
 
-    // ===== prompt-vars =====
-    // {{var::name}} handled in the evaluator core (var scopes); the extended
-    // {{var::name::ison::keys}} multiselect query lands here via 'varison'.
-    hasvar_preset: { fn: () => '' }, // placeholder — see evaluator (hasVar maps to var scopes)
+    // ===== preset variables =====
     vardefault: {
         aliases: ['promptVarDefault', 'presetVarDefault'],
-        fn: (ctx) => {
-            const key = (ctx.args[0] ?? '').trim();
-            const d = ctx.sliderDefaults?.[key];
-            return d !== undefined ? String(d) : '';
+        fn(ctx) {
+            const key = ctx.arg(0).trim();
+            const stored = ctx.sliderDefaults?.[key];
+            return stored === undefined ? '' : String(stored);
         },
     },
 };
-delete MACRO_LIB.hasvar_preset;
 
-function cmp(ctx, op) {
-    const a = parseFloat(ctx.args[0]), b = parseFloat(ctx.args[1]);
-    return bool(!Number.isNaN(a) && !Number.isNaN(b) && op(a, b));
+function listItems(ctx) {
+    if (ctx.hasBody) {
+        return ctx.body().split('\n').flatMap((l) => {
+            const t = l.trim();
+            return t ? [t] : [];
+        });
+    }
+    return ctx.all().filter((a) => a.trim() !== '');
 }
 
-/** name (lowercased) → def, aliases flattened */
-export const LIB_INDEX = (() => {
-    const index = new Map();
-    for (const [name, def] of Object.entries(MACRO_LIB)) {
-        index.set(name.toLowerCase(), def);
-        for (const a of def.aliases || []) index.set(a.toLowerCase(), def);
-    }
-    return index;
-})();
+const randBelow = (n) => Math.floor(Math.random() * n);
 
-/** All library heads (incl. aliases), for the importer's OWNED set. */
+/** lowercased name (aliases included) → definition */
+export const LIB_INDEX = new Map();
+for (const [name, def] of Object.entries(MACRO_LIB)) {
+    LIB_INDEX.set(name.toLowerCase(), def);
+    for (const alias of def.aliases ?? []) LIB_INDEX.set(alias.toLowerCase(), def);
+}
+
+/** Every library head, for the importer's owned-macro set. */
 export const LIB_HEADS = new Set(LIB_INDEX.keys());

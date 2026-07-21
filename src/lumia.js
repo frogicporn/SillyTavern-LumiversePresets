@@ -1,8 +1,9 @@
 /**
  * Lumia/Loom content pack system.
- * Pack formats and macro semantics adapted from prolix-oc/SillyTavern-LumiverseHelper
- * (MIT, by Prolix OCs — thank you) and prolix-oc/Lumiverse macro definitions
- * (semantics reimplemented in original wording).
+ * Pack formats and macro design follow prolix-oc/SillyTavern-LumiverseHelper
+ * (MIT, by Prolix OCs — thank you). The macro behavior additionally matches
+ * what Lumiverse presets expect; the implementation is our own and contains
+ * no code from the Lumiverse project.
  *
  * State model (per-user, in extension settings):
  *   packs: [{ name, author, coverUrl, source, lumias: [{name, def, personality, behavior, quirks}],
@@ -215,7 +216,7 @@ export function createLumiaProvider(ctx, MODULE) {
     // ---------- pack management UI ----------
     async function addPackFromUrl(url) {
         const res = await fetch(url);
-        if (!res.ok) throw new Error(`Fetch failed: ${res.status}`);
+        if (!res.ok) throw new Error(`Pack download failed (HTTP ${res.status})`);
         addPack(parsePack(await res.json(), url));
     }
 

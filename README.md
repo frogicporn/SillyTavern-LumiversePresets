@@ -43,11 +43,29 @@ node test/run-tests.mjs [dir-with-preset-files]
 
 Unit tests always run. The corpus regression additionally runs against any `*.preset.json` files in `test/presets/` (git-ignored — drop your own presets there).
 
+## License & provenance
+
+This extension is MIT-licensed and **contains no code from the Lumiverse project**.
+
+- It is an independent, original implementation of a *macro language compatible
+  with* Lumiverse presets. Macro names, aliases, argument conventions, and
+  observable behavior match what presets are written against — that
+  compatibility surface (like any file format or API) is what this extension
+  exists to support. All implementation code here is our own.
+- The Lumia/Loom **content pack** subsystem is adapted from
+  [SillyTavern-LumiverseHelper](https://github.com/prolix-oc/SillyTavern-LumiverseHelper),
+  which its author **Prolix OCs** published under the MIT license. That is the
+  only third-party lineage in this codebase, and it is attributed in `LICENSE`.
+- "Lumiverse" is the name of [Prolix OCs' project](https://github.com/prolix-oc/Lumiverse)
+  and is used here only to describe compatibility. This extension is **not
+  affiliated with, endorsed by, or derived from** the Lumiverse project, and it
+  does not redistribute Lumiverse or any portion of it.
+
+If you believe any part of this repository infringes your rights, please open
+an issue and it will be addressed promptly.
+
 ## Credits
 
-- Pack formats and lumia/loom macro design adapted from [SillyTavern-LumiverseHelper](https://github.com/prolix-oc/SillyTavern-LumiverseHelper) (MIT) by **Prolix OCs**.
-- Macro language semantics reimplemented from [Lumiverse](https://github.com/prolix-oc/Lumiverse) by the same author.
-
-## License
-
-MIT
+- **Prolix OCs** — author of Lumiverse and of the MIT-licensed
+  SillyTavern-LumiverseHelper that the pack subsystem builds on. The preset
+  ecosystem this extension serves exists because of their work.

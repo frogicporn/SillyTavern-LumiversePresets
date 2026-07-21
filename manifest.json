@@ -1,0 +1,11 @@
+{
+    "display_name": "Lumiverse Presets",
+    "author": "frogicporn",
+    "version": "0.1.0",
+    "description": "Import and run Lumiverse presets in SillyTavern: conditionals, sliders, variable scopes, regex auto-install, and lumia/loom content packs.",
+    "js": "index.js",
+    "css": "style.css",
+    "homePage": "https://github.com/frogicporn/SillyTavern-LumiversePresets",
+    "loading_order": 100,
+    "requires": []
+}

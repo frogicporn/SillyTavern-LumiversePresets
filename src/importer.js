@@ -1,0 +1,243 @@
+/**
+ * Lumiverse .preset.json → SillyTavern chat-completion preset.
+ * Pure module (node-testable): no DOM, no ST imports.
+ */
+import { findMacro, parseHead, splitArgs, OWNED_HEADS, STUB_HEADS, NATIVE_HEADS, LV_PREFIX } from './evaluator.js';
+
+const MARKER_MAP = { // lumiverse marker -> [ST identifier, isPureMarker]
+    main_prompt: ['main', false],
+    nsfw_prompt: ['nsfw', false],
+    jailbreak: ['jailbreak', false],
+    enhance_definitions: ['enhanceDefinitions', false],
+    chat_history: ['chatHistory', true],
+    dialogue_examples: ['dialogueExamples', true],
+    char_description: ['charDescription', true],
+    char_personality: ['charPersonality', true],
+    scenario: ['scenario', true],
+    persona_description: ['personaDescription', true],
+    world_info_before: ['worldInfoBefore', true],
+    world_info_after: ['worldInfoAfter', true],
+};
+const ROLE_MAP = { user_append: 'user', assistant_append: 'assistant' };
+const CONTROL_HEADS = new Set(['if', 'elseif', 'else', 'unless']);
+
+/**
+ * Rewrite one content string: prefix owned macros with lv:, normalize native
+ * heads to canonical casing, normalize {{roll::X}} → {{roll:X}}, leave
+ * unknown macros verbatim. Recurses into macro arguments.
+ */
+export function rewriteContent(text, report) {
+    if (!text || !text.includes('{{')) return text ?? '';
+    let out = '';
+    let pos = 0;
+    while (true) {
+        const m = findMacro(text, pos);
+        if (!m) { out += text.slice(pos); break; }
+        out += text.slice(pos, m.start);
+        out += rewriteMacro(m.inner, report);
+        pos = m.end;
+    }
+    return out;
+}
+
+function rewriteMacro(rawInner, report) {
+    const h = parseHead(rawInner);
+    const inner = rawInner.trim();
+
+    if (h.lv) return `{{${inner}}}`; // already namespaced (idempotent re-import)
+
+    // comments
+    if (h.comment) return `{{${LV_PREFIX}${inner}}}`;
+
+    // variable shorthands {{.x}} {{$x}} {{@x}}
+    if (h.shorthand && !h.closing) return `{{${LV_PREFIX}${inner}}}`;
+
+    const head = (h.head || '').toLowerCase().split('.')[0]; // base head for dotted props like lumiaDef.len
+
+    // control flow (incl. closers {{/if}} and flagged {{#if}})
+    if (CONTROL_HEADS.has(head)) {
+        const rest = rewriteArgsText(restOf(rawInner, h), report);
+        const flags = h.flags || '';
+        const close = h.closing ? '/' : '';
+        const sep = rest ? ' ' : '';
+        // scoped condition uses space form; inline args keep '::'
+        return `{{${LV_PREFIX}${flags}${close}${h.head}${rest.startsWith('::') ? rest : sep + rest}}}`;
+    }
+
+    if (OWNED_HEADS.has(head)) {
+        const rest = rewriteArgsText(restOf(rawInner, h), report);
+        if (STUB_HEADS.has(head)) report?.count('stubbed', h.head);
+        return `{{${LV_PREFIX}${h.head}${rest ? '::' + rest : ''}}}`;
+    }
+
+    if (NATIVE_HEADS.has(head)) {
+        const canonical = NATIVE_HEADS.get(head);
+        let rest = restOf(rawInner, h);
+        if (canonical === 'roll' || canonical === 'random' || canonical === 'pick') {
+            return `{{${canonical}${rest ? ':' + rest.trim() : ''}}}`;
+        }
+        rest = rewriteArgsText(rest, report);
+        return `{{${canonical}${rest ? '::' + rest : ''}}}`;
+    }
+
+    report?.count('unknown', h.head || inner.slice(0, 24));
+    return `{{${rawInner}}}`; // verbatim passthrough
+}
+
+/** Raw text after the head token, preserving arg separators. */
+function restOf(rawInner, h) {
+    const inner = rawInner.trim();
+    let s = inner;
+    if (h.flags) s = s.replace(/^#+/, '');
+    if (h.closing) return '';
+    if (h.shorthand) return '';
+    const idx = s.search(/[:\s]/);
+    if (idx === -1) return '';
+    let rest = s.slice(idx);
+    if (rest.startsWith('::')) rest = rest.slice(2);
+    else if (rest.startsWith(':')) rest = rest.slice(1);
+    else rest = rest.replace(/^\s+/, '');
+    return rest;
+}
+
+function rewriteArgsText(text, report) {
+    if (!text || !text.includes('{{')) return text ?? '';
+    return rewriteContent(text, report);
+}
+
+export function makeReport() {
+    const counts = { stubbed: new Map(), unknown: new Map() };
+    return {
+        count(kind, head) {
+            const m = counts[kind];
+            m.set(head, (m.get(head) || 0) + 1);
+        },
+        summary() {
+            const fmt = (m) => [...m.entries()].sort((a, b) => b[1] - a[1]).map(([h, c]) => `${h} ×${c}`);
+            return { stubbed: fmt(counts.stubbed), unknown: fmt(counts.unknown) };
+        },
+    };
+}
+
+/** Parse and validate a Lumiverse preset file (schema 1 and 2). */
+export function parseLumiversePreset(json) {
+    if (json?.type !== 'lumiverse_preset' || !json?.preset?.blocks) {
+        throw new Error('Not a Lumiverse preset file (expected type "lumiverse_preset" with preset.blocks).');
+    }
+    return json;
+}
+
+/** Flatten promptVariables (block-keyed) into one {name: value} object. */
+export function extractVariables(preset) {
+    const out = {};
+    for (const group of Object.values(preset.promptVariables || {})) {
+        for (const [k, v] of Object.entries(group || {})) out[k] = v;
+    }
+    return out;
+}
+
+/**
+ * Build the ST chat-completion preset object.
+ * Returns { stPreset, report }.
+ */
+export function convertPreset(json, { uuid = () => crypto.randomUUID() } = {}) {
+    const lumi = parseLumiversePreset(json);
+    const p = lumi.preset;
+    const report = makeReport();
+
+    const prompts = [];
+    const order = [];
+    for (const b of p.blocks) {
+        const marker = b.marker || '';
+        let entry;
+        if (MARKER_MAP[marker]) {
+            const [ident, pure] = MARKER_MAP[marker];
+            entry = pure
+                ? { identifier: ident, name: b.name, system_prompt: true, marker: true }
+                : {
+                    identifier: ident, name: b.name, system_prompt: true, marker: false,
+                    role: ROLE_MAP[b.role] || b.role,
+                    content: rewriteContent(b.content || '', report),
+                    injection_position: 0, injection_depth: 4, forbid_overrides: false,
+                };
+        } else {
+            const absolute = b.position === 'in_history' || b.position === 'post_history';
+            entry = {
+                identifier: b.id || uuid(),
+                name: b.name,
+                system_prompt: false, marker: false,
+                role: ROLE_MAP[b.role] || b.role,
+                content: rewriteContent(b.content || '', report),
+                injection_position: absolute ? 1 : 0,
+                injection_depth: b.depth || 0,
+                injection_order: 100, injection_trigger: [],
+                forbid_overrides: false,
+            };
+        }
+        prompts.push(entry);
+        order.push({ identifier: entry.identifier, enabled: !!b.enabled });
+    }
+
+    const pb = p.promptBehavior || {};
+    const cs = p.completionSettings || {};
+    const so = p.samplerOverrides || {};
+    const rw = (s) => rewriteContent(s || '', report);
+
+    const stPreset = {
+        temperature: so.temperature ?? 1.0,
+        frequency_penalty: so.frequencyPenalty ?? 0,
+        presence_penalty: so.presencePenalty ?? 0,
+        top_p: so.topP || 1,
+        top_k: so.topK ?? 0,
+        stream_openai: so.streaming !== false,
+        names_behavior: cs.namesBehavior ?? 0,
+        continue_postfix: cs.continuePostfix ?? ' ',
+        continue_prefill: !!cs.continuePrefill,
+        squash_system_messages: !!cs.squashSystemMessages,
+        function_calling: !!cs.enableFunctionCalling,
+        image_inlining: !!cs.sendInlineMedia,
+        claude_use_sysprompt: cs.useSystemPrompt !== false,
+        assistant_prefill: rw(cs.assistantPrefill),
+        assistant_impersonation: rw(cs.assistantImpersonation),
+        send_if_empty: rw(pb.sendIfEmpty),
+        impersonation_prompt: rw(pb.impersonationPrompt),
+        new_chat_prompt: rw(pb.newChatPrompt),
+        new_group_chat_prompt: rw(pb.newGroupChatPrompt),
+        group_nudge_prompt: rw(pb.groupNudge),
+        continue_nudge_prompt: rw(pb.continueNudge),
+        prompts,
+        prompt_order: [{ character_id: 100001, order }],
+    };
+    if ((p.advancedSettings?.seed ?? -1) !== -1) stPreset.seed = p.advancedSettings.seed;
+    if (so.maxTokens) stPreset.openai_max_tokens = so.maxTokens;
+    if (so.contextSize) stPreset.openai_max_context = so.contextSize;
+
+    return { stPreset, report, variables: extractVariables(p), lumiName: p.name || 'Lumiverse Preset' };
+}
+
+const REGEX_PLACEMENT = { user_input: 1, ai_output: 2, slash_command: 3, world_info: 5, reasoning: 6 };
+const REGEX_SUBST = { none: 0, raw: 1, escaped: 2 };
+
+/** Convert Lumiverse regex_scripts to ST regex script objects, namespaced for replace-on-reimport. */
+export function convertRegexScripts(json, presetKey, { uuid = () => crypto.randomUUID() } = {}) {
+    const scripts = [];
+    for (const r of json.regex_scripts || []) {
+        scripts.push({
+            id: uuid(),
+            scriptName: r.name,
+            findRegex: `/${r.find_regex}/${r.flags || ''}`,
+            replaceString: r.replace_string || '',
+            trimStrings: r.trim_strings || [],
+            placement: [...new Set((r.placement || []).map(x => REGEX_PLACEMENT[x]).filter(Boolean))].sort(),
+            disabled: !!r.disabled,
+            markdownOnly: (r.target || []).includes('display'),
+            promptOnly: (r.target || []).includes('prompt'),
+            runOnEdit: !!r.run_on_edit,
+            substituteRegex: REGEX_SUBST[r.substitute_macros] ?? 0,
+            minDepth: r.min_depth ?? null,
+            maxDepth: r.max_depth ?? null,
+            lvpPreset: presetKey, // our namespace tag for replace-on-reimport
+        });
+    }
+    return scripts;
+}

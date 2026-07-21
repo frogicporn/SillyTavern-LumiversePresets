@@ -1,0 +1,4 @@
+node_modules/
+test/presets/
+*.log
+.DS_Store

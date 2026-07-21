@@ -134,6 +134,225 @@ function makeAdapter(over = {}) {
     check('cross-message state', chat[0].content, 'mode=fast seen=yes');
 }
 
+// ---------- append-role relocation (Lumiverse applyAppendGroup semantics) ----------
+{
+    const ev = createEvaluator(makeAdapter());
+    const mk = () => ([
+        { role: 'system', content: 'rules' },
+        { role: 'assistant', content: '{{lv:blk}}identity block' },   // preset block — not a target
+        { role: 'user', content: 'hello there' },                      // history
+        { role: 'assistant', content: 'char reply one' },              // history
+        { role: 'user', content: 'and again' },                        // history
+        { role: 'assistant', content: 'char reply two' },              // history (depth 0 target)
+        { role: 'assistant', content: '{{lv:append::assistant::0}}<rolls>check</rolls>' },
+        { role: 'assistant', content: '{{lv:append::assistant::0}} extra' },
+        { role: 'user', content: '{{lv:append::user::1}}[nudge]' },
+    ]);
+    const chat = mk();
+    ev.evaluateMessages(chat);
+    check('append messages removed', chat.filter(m => m.content.includes('lv:append')).length, 0);
+    check('assistant appends merged into last reply', chat.find(m => m.content.startsWith('char reply two'))?.content,
+        'char reply two\n<rolls>check</rolls> extra');
+    check('user append depth 1 hits older user msg', chat.find(m => m.content.startsWith('hello'))?.content,
+        'hello there\n[nudge]');
+    check('blk block not used as target and tag stripped', chat[1].content, 'identity block');
+    check('appends merged, not trailing', chat[chat.length - 1].content.startsWith('char reply two'), true);
+
+    // fresh chat: no history of the base role → append dropped silently
+    const fresh = [
+        { role: 'system', content: 'rules' },
+        { role: 'user', content: 'first message' },
+        { role: 'assistant', content: '{{lv:append::assistant::0}}engine check' },
+    ];
+    ev.evaluateMessages(fresh);
+    check('append dropped with no target', fresh.some(m => m.content.includes('engine check')), false);
+    check('fresh chat ends on user', fresh[fresh.length - 1].role, 'user');
+}
+
+// ---------- importer emits append sentinels and blk tags ----------
+{
+    const { convertPreset } = await import('../src/importer.js');
+    const { stPreset } = convertPreset({
+        type: 'lumiverse_preset',
+        preset: {
+            name: 'T',
+            blocks: [
+                { id: 'a', name: 'sys', role: 'system', position: 'pre_history', depth: 0, content: 'x', enabled: true, marker: null },
+                { id: 'b', name: 'identity', role: 'assistant', position: 'pre_history', depth: 0, content: 'i am', enabled: true, marker: null },
+                { id: 'c', name: 'rolls', role: 'assistant_append', position: 'pre_history', depth: 0, content: 'check', enabled: true, marker: null },
+                { id: 'd', name: 'nudge', role: 'user_append', position: 'pre_history', depth: 2, content: 'go', enabled: true, marker: null },
+            ],
+        },
+    });
+    const byId = Object.fromEntries(stPreset.prompts.map(p => [p.identifier, p]));
+    check('system block untagged', byId.a.content, 'x');
+    check('assistant block tagged', byId.b.content, '{{lv:blk}}i am');
+    check('assistant_append sentinel', byId.c.content, '{{lv:append::assistant::0}}check');
+    check('user_append sentinel with depth', byId.d.content, '{{lv:append::user::2}}go');
+    check('append role mapped to base', byId.c.role, 'assistant');
+}
+
+// ---------- stateless macro library ----------
+{
+    const ev = createEvaluator(makeAdapter({ getSliders: () => ({ mood: 'dark', level: 7 }) }));
+    const s = ev.newState();
+    const t = (src) => ev.evalText(src, s);
+
+    // logic
+    check('and true', t('{{lv:and::true::1::yes}}'), 'true');
+    check('and false', t('{{lv:and::true::0}}'), '');
+    check('and lazy dead arg', (t('{{lv:and::0::{{lv:setvar::poison::1}}x}}'), s.vars.has('poison')), false);
+    check('or', t('{{lv:or::0::off::x}}'), 'true');
+    check('not', t('{{lv:not::off}}'), 'true');
+    // note: whitespace-only args are trimmed by our head parser, so {{empty:: }}
+    // reads as no-arg (a knowing divergence from Lumiverse's exact behavior)
+    check('empty', t('[{{lv:empty::}}|{{lv:empty::x}}]'), '[true|]');
+    check('blank', t('{{lv:blank::   }}'), 'true');
+    check('isNumber alias', t('{{lv:isNumber::3.5}}'), 'true');
+    check('integer', t('{{lv:int::-42}}·{{lv:integer::4.2}}'), 'true·'),
+    check('matches', t('{{lv:matches::Hello::^h::i}}'), 'true');
+    check('startsWith/endsWith', t('{{lv:startsWith::foobar::foo}}{{lv:endsWith::foobar::bar}}'), 'truetrue');
+    check('eq numeric', t('{{lv:eq::07::7}}'), 'true');
+    check('ne string', t('{{lv:ne::a::b}}'), 'true');
+    check('gt/lte', t('{{lv:gt::5::3}}{{lv:lte::3::3}}'), 'truetrue');
+    check('switch inline', t('{{lv:switch::b::a::1::b::2::3}}'), '2');
+    check('switch inline default', t('{{lv:switch::z::a::1::b::2::fallback}}'), 'fallback');
+    check('switch scoped', t('{{lv:switch::{{lv:.mood}}}}{{lv:case::light}}day{{lv:/case}}{{lv:case::dark}}night{{lv:/case}}{{lv:default}}dusk{{lv:/default}}{{lv:/switch}}'), 'night');
+    check('switch scoped default', t('{{lv:switch::nope}}{{lv:case::a}}x{{lv:/case}}{{lv:default}}dusk{{lv:/default}}{{lv:/switch}}'), 'dusk');
+    check('fallback alias', t('{{lv:fallback::::backup}}'), 'backup');
+    check('default keeps truthy', t('{{lv:default::keep::backup}}'), 'keep');
+
+    // math
+    check('calc', t('{{lv:calc::(2+3)*4}}'), '20');
+    check('calc div0', t('{{lv:calc::5/0}}'), '0');
+    check('calc float noise', t('{{lv:calc::0.1+0.2}}'), '0.3');
+    check('min/max', t('{{lv:min::4::9::2}}/{{lv:max::4::9::2}}'), '2/9');
+    check('clamp', t('{{lv:clamp::15::0::10}}'), '10');
+    check('abs/floor/ceil', t('{{lv:abs::-3}}{{lv:floor::2.9}}{{lv:ceil::2.1}}'), '323');
+    check('mod', t('{{lv:mod::7::3}}'), '1');
+    check('round decimals', t('{{lv:round::3.14159::2}}'), '3.14');
+
+    // strings
+    check('len', t('{{lv:len::hello}}'), '5');
+    check('upper scoped', t('{{lv:upper}}mixed Case{{lv:/upper}}'), 'MIXED CASE');
+    check('lower', t('{{lv:lower::ABC}}'), 'abc');
+    check('capitalize', t('{{lv:capitalize::hello there}}'), 'Hello there');
+    check('replace', t('{{lv:replace::o::0::foo}}'), 'f00');
+    check('replace scoped', t('{{lv:replace::a::b}}banana{{lv:/replace}}'), 'bbnbnb');
+    check('substr', t('{{lv:substr::abcdef::1::4}}'), 'bcd');
+    check('split', t('{{lv:split::a|b|c::|::1}}'), 'b');
+    check('split negative', t('{{lv:split::a,b,c::,::-1}}'), 'c');
+    check('join skips blanks', t('{{lv:join:: & ::x::::y}}'), 'x & y');
+    check('repeat', t('{{lv:repeat::3::ab}}'), 'ababab');
+    check('wrap empty', t('{{lv:wrap::<::>::}}'), '');
+    check('wrap', t('{{lv:wrap::(::)::hi}}'), '(hi)');
+    check('regex', t('{{lv:regex::\\d+::N::a1b22}}'), 'aNbN');
+    check('tokenCount', t('{{lv:tokens::abcdefgh}}'), '2');
+    check('truncate short', t('{{lv:truncate::tiny::100}}'), 'tiny');
+    check('reverse string', t('{{lv:reverse::abc}}'), 'cba');
+
+    // lists
+    check('range single', t('{{lv:range::4}}'), '1, 2, 3, 4');
+    check('range desc', t('{{lv:range::3::1}}'), '3, 2, 1');
+    check('range step', t('{{lv:range::0::10::5}}'), '0, 5, 10');
+    check('count', t('{{lv:count::a, b,, c}}'), '3');
+    check('includes', t('{{lv:contains::a, b, c::b}}'), 'true');
+    check('nth negative', t('{{lv:nth::a, b, c::-1}}'), 'c');
+    check('first/last', t('{{lv:first::x, y}}{{lv:last::x, y}}'), 'xy');
+    check('slice', t('{{lv:slice::a, b, c, d::1::3}}'), 'b, c');
+    check('take negative', t('{{lv:take::a, b, c::-2}}'), 'b, c');
+    check('sort numeric', t('{{lv:sort::10, 2, 33}}'), '2, 10, 33');
+    check('sort desc alpha', t('{{lv:sort::b, a, c::desc}}'), 'c, b, a');
+    check('unique', t('{{lv:unique::a, b, a, c, b}}'), 'a, b, c');
+    check('reverseList', t('{{lv:reverse_list::1, 2, 3}}'), '3, 2, 1');
+    check('sum/avg', t('{{lv:sum::1, 2, x, 3}}/{{lv:avg::2, 4}}'), '6/3');
+    check('listMax empty', t('{{lv:listMax::x, y}}'), '');
+
+    // formatting
+    check('bullets', t('{{lv:bullets::a::b}}'), '- a\n- b');
+    check('numbered scoped', t('{{lv:numbered}}a\nb{{lv:/numbered}}'), '1. a\n2. b');
+
+    // entropy — range semantics
+    {
+        const r = Number(t('{{lv:random::5::7}}'));
+        check('random numeric range', r >= 5 && r <= 7, true);
+        check('pick from list', ['a', 'b'].includes(t('{{lv:pick::a::b}}')), true);
+        const d = Number(t('{{lv:dice::2d6}}'));
+        check('dice 2d6 bounds', d >= 2 && d <= 12, true);
+    }
+
+    // iteration
+    check('foreach basic', t('{{lv:foreach::a,b,c}}[{{lv:.item}}]{{lv:/foreach}}'), '[a][b][c]');
+    check('foreach bindings', t('{{lv:foreach::x,y::v}}{{lv:.v_number}}/{{lv:.v_count}}{{lv:if .v_last}}!{{lv:/if}}{{lv:/foreach}}'), '1/22/2!');
+    check('foreach custom delim', t('{{lv:foreach::a|b::it::|}}{{lv:.it}}{{lv:/foreach}}'), 'ab');
+    check('loop var restored', (t('{{lv:setvar::item::orig}}{{lv:foreach::a,b}}{{lv:.item}}{{lv:/foreach}}{{lv:.item}}'),
+        ev.evalText('{{lv:.item}}', s)), 'orig');
+    check('map', t('{{lv:map::a,b::x}}{{lv:upper::{{lv:.x}}}}{{lv:/map}}'), 'A, B');
+    check('map out delim', t('{{lv:map::a,b::x::,::-}}{{lv:.x}}{{lv:/map}}'), 'a-b');
+    check('filter', t('{{lv:filter::1,5,10,2::n}}{{lv:.n}} > 3{{lv:/filter}}'), '5, 10');
+    check('some', t('{{lv:some::1,9::n}}{{lv:.n}} > 5{{lv:/some}}'), 'true');
+    check('every false', t('{{lv:every::1,9::n}}{{lv:.n}} > 5{{lv:/every}}'), '');
+    check('every empty list', t('{{lv:every::::n}}x{{lv:/every}}'), '');
+    check('nested foreach', t('{{lv:foreach::1,2::i}}{{lv:foreach::a,b::j}}{{lv:.i}}{{lv:.j}}{{lv:/foreach}}{{lv:/foreach}}'), '1a1b2a2b');
+    check('let scoped', t('{{lv:let::tone::grim}}{{lv:.tone}}{{lv:/let}}|{{lv:.tone}}'), 'grim|');
+
+    // prompt-vars extensions
+    check('var reads slider', t('{{lv:var::mood}}'), 'dark');
+    check('var ison all selected', t('{{lv:setvar::opts::a, b, c}}{{lv:var::opts::ison::a,b}}'), 'true');
+    check('var ison missing key', t('{{lv:var::opts::ison::a,z}}'), 'false');
+
+    // composability with conditionals
+    check('lib inside if', t('{{lv:if {{lv:gt::{{lv:.level}}::5}}}}high{{lv:else}}low{{lv:/if}}'), 'high');
+    check('calc inside setvar', t('{{lv:setvar::n::{{lv:calc::2*3}}}}{{lv:.n}}'), '6');
+}
+
+// ---------- importer rewrites for library heads ----------
+{
+    const r = makeReport();
+    check('rewrite foreach + closer', rewriteContent('{{foreach::a,b}}{{.item}}{{/foreach}}', r),
+        '{{lv:foreach::a,b}}{{lv:.item}}{{lv:/foreach}}');
+    check('rewrite eq nested', rewriteContent('{{if {{eq::{{getvar::x}}::5}}}}y{{/if}}', r),
+        '{{lv:if {{lv:eq::{{lv:getvar::x}}::5}}}}y{{lv:/if}}');
+    check('random now owned', rewriteContent('{{random::1::10}}', r), '{{lv:random::1::10}}');
+    check('roll stays native', rewriteContent('{{roll::1d20}}', r), '{{roll:1d20}}');
+    check('calc owned', rewriteContent('{{calc::1+2}}', r), '{{lv:calc::1+2}}');
+}
+
+// ---------- variable group extraction ----------
+{
+    const { extractVariableGroups } = await import('../src/importer.js');
+    const groups = extractVariableGroups({
+        blocks: [
+            { id: 'b1', name: ' CoT Variables ', variables: [
+                { name: 'step1token', label: 'Step 1 CoT Tokens', type: 'number', min: 50, max: 2000, step: 50, description: 'tokens for step 1' },
+            ] },
+            { id: 'b2', name: 'User Settings' },
+            { id: 'b3', name: 'Defaults Only', variables: [{ name: 'mood', label: 'Mood', type: 'select', defaultValue: 'calm', options: [{ label: 'Calm', value: 'calm' }] }] },
+        ],
+        promptVariables: { b1: { step1token: 700, step2token: 150 }, b2: { Volleys: 5 } },
+    });
+    check('groups keep block names', groups.map(g => g.name), ['CoT Variables', 'User Settings', 'Defaults Only']);
+    check('def metadata merged', groups[0].vars[0], { name: 'step1token', label: 'Step 1 CoT Tokens', authorLabel: 'Step 1 CoT Tokens', type: 'number', min: 50, max: 2000, step: 50, description: 'tokens for step 1', options: [] });
+    check('missing def falls back', groups[0].vars[1].label, 'step2token');
+    check('def-only block included', groups[2].vars[0].type, 'select');
+    check('orphan group named Variables', extractVariableGroups({ blocks: [], promptVariables: { x: { a: 1 } } })[0].name, 'Variables');
+    const enriched = extractVariableGroups({
+        blocks: [
+            { id: 'c', name: 'CoT', content: 'checklist:\nStep 1: Gather Wits (breathe)\nStep 2 — Physics Check\n', variables: [
+                { name: 'step1token', label: 'Step 1 CoT Tokens', type: 'number' },
+                { name: 'step2token', label: 'Step 2 CoT Tokens', type: 'number' },
+            ] },
+        ],
+        promptVariables: { c: { step1token: 700, step2token: 100 } },
+    });
+    check('step titles harvested into labels', enriched[0].vars.map(v => v.label),
+        ['Step 1 · Gather Wits', 'Step 2 · Physics Check']);
+    check('author label preserved', enriched[0].vars[0].authorLabel, 'Step 1 CoT Tokens');
+    const { extractVariables } = await import('../src/importer.js');
+    const flat = extractVariables({ blocks: [{ id: 'b', variables: [{ name: 'x', defaultValue: 3 }, { name: 'y', defaultValue: 1 }] }], promptVariables: { b: { y: 9 } } });
+    check('defaults seeded, values win', flat, { x: 3, y: 9 });
+}
+
 // ---------- lumia/loom pack system ----------
 {
     const { parsePack, createLumiaProvider } = await import('../src/lumia.js');

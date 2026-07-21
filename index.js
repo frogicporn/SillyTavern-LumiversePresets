@@ -62,7 +62,7 @@ function onPromptReady(data) {
 // ---------- import ----------
 async function importPresetFile(file) {
     const json = JSON.parse(await file.text());
-    const { stPreset, report, variables, lumiName } = convertPreset(json);
+    const { stPreset, report, variables, variableGroups, lumiName } = convertPreset(json);
     const presetManager = ctx.getPresetManager('openai');
 
     const norm = (n) => String(n ?? '').trim();
@@ -88,6 +88,7 @@ async function importPresetFile(file) {
         sourceFile: file.name,
         importedAt: Date.now(),
         variables,
+        variableGroups,
         report: report.summary(),
     };
     ctx.saveSettingsDebounced();
@@ -121,74 +122,41 @@ function niceMax(v) {
     return Math.pow(10, Math.ceil(Math.log10(m)));
 }
 
-function renderPanel() {
-    const anchor = document.getElementById('completion_prompt_manager');
-    if (!anchor) return;
-    let panel = document.getElementById('lvp_panel');
-    if (!panel) {
-        panel = document.createElement('div');
-        panel.id = 'lvp_panel';
-        anchor.insertAdjacentElement('afterend', panel);
-    }
-    const entry = activeLumiEntry();
-    const s = settings();
+function varRowHtml(def, value) {
+    const esc = (s) => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+    // tolerate pre-metadata imports where vars were plain name strings
+    if (typeof def === 'string') def = { name: def, label: def, type: null };
+    const tipBase = def.authorLabel && def.authorLabel !== def.label ? `${def.authorLabel} (${def.name})` : def.name;
+    const tip = esc(def.description ? `${tipBase} — ${def.description}` : tipBase);
+    const head = `<div class="lvp_var" data-key="${esc(def.name)}" data-type="${esc(def.type || '')}">
+        <span class="lvp_var_name" title="${tip}">${esc(def.label)}</span>`;
 
-    let html = `
-        <div class="lvp_header">
-            <b>Lumiverse</b>
-            <div class="menu_button lvp_import_btn" title="Import a Lumiverse .preset.json">
-                <i class="fa-solid fa-file-import"></i> Import Lumiverse preset
-            </div>
+    const numeric = def.type === 'slider' || def.type === 'number'
+        || (!def.type && value !== '' && !Number.isNaN(Number(value)));
+    if (def.type === 'select' && def.options?.length) {
+        const opts = def.options.map(o =>
+            `<option value="${esc(o.value)}" ${String(o.value) === String(value) ? 'selected' : ''}>${esc(o.label)}</option>`).join('');
+        return `${head}<select class="lvp_select text_pole">${opts}</select></div>`;
+    }
+    if (def.type === 'switch') {
+        return `${head}<label class="checkbox_label lvp_switch_label"><input type="checkbox" class="lvp_switch" ${Number(value) ? 'checked' : ''}><span></span></label></div>`;
+    }
+    if (numeric) {
+        const min = def.min ?? 0;
+        const max = def.max ?? niceMax(value);
+        const step = def.step ?? 1;
+        return `${head}
+            <input type="range" class="lvp_slider" min="${min}" max="${max}" step="${step}" value="${Number(value)}">
+            <input type="number" class="lvp_num text_pole" step="${step}" value="${Number(value)}">
         </div>`;
-
-    if (entry) {
-        const vars = Object.entries(entry.variables || {});
-        html += `<div class="lvp_active">Active Lumiverse preset · ${vars.length} variables</div>`;
-        if (vars.length) {
-            html += '<div class="lvp_vars">';
-            for (const [key, value] of vars) {
-                const num = typeof value === 'number' || (value !== '' && !Number.isNaN(Number(value)));
-                if (num) {
-                    const max = niceMax(value);
-                    html += `
-                        <div class="lvp_var" data-key="${key}">
-                            <span class="lvp_var_name">${key}</span>
-                            <input type="range" class="lvp_slider" min="0" max="${max}" step="1" value="${Number(value)}">
-                            <input type="number" class="lvp_num" value="${Number(value)}">
-                        </div>`;
-                } else {
-                    html += `
-                        <div class="lvp_var" data-key="${key}">
-                            <span class="lvp_var_name">${key}</span>
-                            <input type="text" class="lvp_text text_pole" value="${String(value).replace(/"/g, '&quot;')}">
-                        </div>`;
-                }
-            }
-            html += '</div>';
-        }
-    } else if (Object.keys(s.presets).length) {
-        html += '<div class="lvp_hint">Current preset is not a Lumiverse import.</div>';
     }
-    panel.innerHTML = html;
+    return `${head}<input type="text" class="lvp_text text_pole" value="${esc(value)}"></div>`;
+}
 
-    panel.querySelector('.lvp_import_btn').addEventListener('click', () => {
-        const input = document.createElement('input');
-        input.type = 'file';
-        input.accept = '.json';
-        input.addEventListener('change', async () => {
-            if (!input.files?.length) return;
-            try {
-                await importPresetFile(input.files[0]);
-                toastr.success('Lumiverse preset imported');
-            } catch (err) {
-                console.error('[LumiversePresets] import failed', err);
-                toastr.error(String(err.message || err), 'Lumiverse import failed');
-            }
-        });
-        input.click();
-    });
-
-    for (const row of panel.querySelectorAll('.lvp_var')) {
+function bindVarRows(root) {
+    for (const row of root.querySelectorAll('.lvp_var')) {
+        if (row.dataset.lvpBound) continue;
+        row.dataset.lvpBound = '1';
         const key = row.dataset.key;
         const save = (val) => {
             const e = activeLumiEntry();
@@ -200,13 +168,134 @@ function renderPanel() {
         const slider = row.querySelector('.lvp_slider');
         const numBox = row.querySelector('.lvp_num');
         const textBox = row.querySelector('.lvp_text');
+        const select = row.querySelector('.lvp_select');
+        const toggle = row.querySelector('.lvp_switch');
         if (slider && numBox) {
             slider.addEventListener('input', () => { numBox.value = slider.value; save(slider.value); });
             numBox.addEventListener('input', () => { slider.value = numBox.value; save(numBox.value); });
         }
         if (textBox) textBox.addEventListener('input', () => save(textBox.value));
+        if (select) select.addEventListener('change', () => save(select.value));
+        if (toggle) toggle.addEventListener('change', () => save(toggle.checked ? 1 : 0));
     }
+}
 
+/**
+ * Inject each variable group INSIDE its owning block's row in the prompt
+ * manager list. Rows live inside the block's <li> so sorting drags them along
+ * and ST's order-save (which reads data-pm-identifier per item) is untouched.
+ */
+function injectInlineVars() {
+    const entry = activeLumiEntry();
+    const list = document.getElementById('completion_prompt_manager_list');
+    if (!entry || !list) return;
+    // clean up strays from older versions: block-owned groups mistakenly hosted on the panel
+    for (const b of document.querySelectorAll('#lvp_panel .lvp_inline')) {
+        if (/^[0-9a-f-]{8,}/i.test(b.dataset.lvpGroup || '')) b.remove();
+    }
+    const groups = entry.variableGroups?.length
+        ? entry.variableGroups
+        : [{ id: null, name: 'Variables', vars: Object.keys(entry.variables || {}) }]; // pre-groups imports
+    for (const group of groups) {
+        const vars = group.vars
+            .map(v => (typeof v === 'string' ? { name: v, label: v, type: null } : v))
+            .filter(v => v.name in (entry.variables || {}));
+        if (!vars.length) continue;
+        const groupKey = group.id ?? group.name;
+        if (list.querySelector(`[data-lvp-group="${CSS.escape(groupKey)}"]`)
+            || document.querySelector(`#lvp_panel [data-lvp-group="${CSS.escape(groupKey)}"]`)) continue;
+        // render as a SIBLING row after the block's li — never inside it (ST's row
+        // is a flex layout that breaks) and without the draggable class (so ST's
+        // sortable ordering ignores it). If the li isn't rendered yet, the
+        // MutationObserver retries on the next list render.
+        const li = group.id !== null ? list.querySelector(`li[data-pm-identifier="${CSS.escape(group.id)}"]`) : null;
+        const inner = `<details open><summary><i class="fa-solid fa-sliders"></i> ${vars.length} variable${vars.length > 1 ? 's' : ''}</summary>
+            <div class="lvp_vars">${vars.map(v => varRowHtml(v, entry.variables[v.name])).join('')}</div></details>`;
+        let box;
+        if (li) {
+            box = document.createElement('li');
+            box.className = 'lvp_inline_row';
+            box.dataset.lvpGroup = groupKey;
+            box.innerHTML = inner;
+            li.insertAdjacentElement('afterend', box);
+        } else if (group.id === null) {
+            box = document.createElement('div');
+            box.className = 'lvp_inline';
+            box.dataset.lvpGroup = groupKey;
+            box.innerHTML = inner;
+            document.getElementById('lvp_panel')?.appendChild(box);
+        } else {
+            continue;
+        }
+        bindVarRows(box);
+    }
+}
+
+let observing = false;
+function observePromptManager() {
+    if (observing) return;
+    const anchor = document.getElementById('completion_prompt_manager');
+    if (!anchor) return;
+    observing = true;
+    let scheduled = false;
+    new MutationObserver(() => {
+        if (scheduled) return;
+        scheduled = true;
+        requestAnimationFrame(() => { scheduled = false; injectInlineVars(); });
+    }).observe(anchor, { childList: true, subtree: false });
+}
+
+function openImportDialog() {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = '.json';
+    input.addEventListener('change', async () => {
+        if (!input.files?.length) return;
+        try {
+            await importPresetFile(input.files[0]);
+            toastr.success('Lumiverse preset imported');
+        } catch (err) {
+            console.error('[LumiversePresets] import failed', err);
+            toastr.error(String(err.message || err), 'Lumiverse import failed');
+        }
+    });
+    input.click();
+}
+
+/** Put "Import Lumiverse preset" in the preset toolbar, next to ST's own import button. */
+function injectToolbarButton() {
+    if (document.getElementById('lvp_import_top')) return;
+    const anchor = document.getElementById('import_oai_preset');
+    if (!anchor) return;
+    const btn = document.createElement('div');
+    btn.id = 'lvp_import_top';
+    btn.className = 'menu_button menu_button_icon';
+    btn.title = 'Import Lumiverse preset (.preset.json)';
+    btn.innerHTML = '<i class="fa-solid fa-moon"></i>';
+    btn.addEventListener('click', openImportDialog);
+    anchor.insertAdjacentElement('afterend', btn);
+}
+
+function renderPanel() {
+    const anchor = document.getElementById('completion_prompt_manager');
+    if (!anchor) return;
+    injectToolbarButton();
+    let panel = document.getElementById('lvp_panel');
+    if (!panel) {
+        panel = document.createElement('div');
+        panel.id = 'lvp_panel';
+        anchor.insertAdjacentElement('afterend', panel);
+    }
+    const entry = activeLumiEntry();
+
+    let html = '';
+    if (entry) {
+        html = '<div class="lvp_active"><i class="fa-solid fa-moon"></i> Lumiverse preset active — variables are inline with their blocks above.</div>';
+    }
+    panel.innerHTML = html;
+
+    observePromptManager();
+    injectInlineVars();
     lumia.renderUI(panel);
 }
 

@@ -6,6 +6,7 @@ Import and run [Lumiverse](https://github.com/prolix-oc/Lumiverse) presets (`.pr
 
 - **One-click import** of Lumiverse preset files (schema 1 and 2) into SillyTavern's native prompt manager — blocks, ordering, roles, and enabled states preserved.
 - **Full macro runtime**: `{{if}}/{{elseif}}/{{else}}/{{unless}}` with comparison operators, `{{.var}}`/`{{$var}}`/`{{@var}}` shorthands, all three Lumiverse variable scopes (per-generation, per-chat, global), dead branches never execute side effects.
+- **The stateless macro library**: logic (`and`/`or`/`not`/`eq`/`switch` with scoped cases…), math (`calc` expression parser, `clamp`, `round`…), strings (`upper`/`replace`/`regex`/`join`/`truncate`…), lists (`range`/`sort`/`unique`/`sum`/`slice`…), iteration (`foreach`/`map`/`filter`/`some`/`every` with loop-variable bindings), `let` scoping, `bullets`/`numbered`, Lumiverse-semantics `random`/`pick`/`dice`, and all documented aliases.
 - **Preset sliders**: a Lumiverse panel appears under the prompt list in AI Response Configuration with the preset's variables as live sliders/inputs.
 - **Regex scripts auto-install** (namespaced per preset, replaced on re-import).
 - **Lumia/Loom packs**: load packs by URL or file (native and World Book formats), select definitions/behaviors/personalities/styles/utils/retrofits, Sovereign Hand, `<loom_sum>` summary capture.

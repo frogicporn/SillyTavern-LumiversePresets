@@ -14,6 +14,8 @@
  * engine never touches them; this evaluator only acts on lv:-prefixed macros.
  */
 
+import { LIB_INDEX, LIB_HEADS } from './macro-lib.js';
+
 export const LV_PREFIX = 'lv:';
 
 const FALSY = new Set(['', '0', 'false', 'null', 'undefined', 'no', 'off']);
@@ -45,6 +47,8 @@ export const OWNED_HEADS = new Set([
     'isnarrator', 'groupothers', 'isgroupchat',
     // logic primitives seen in preset corpus
     'not',
+    // internal sentinels (importer-generated; resolve to nothing if left behind)
+    'append', 'blk',
     // server-backed Lumiverse state → stubs
     'arc', 'memorysalience', 'relationships', 'entities', 'entitycount',
     'entityfacts', 'entityname', 'cortexactive', 'charactercolors',
@@ -52,6 +56,8 @@ export const OWNED_HEADS = new Set([
     'databank', 'databankactive', 'databankcount', 'databankraw',
     'isMultiplayer'.toLowerCase(), 'players', 'playercount', 'currentplayer', 'hostname',
 ]);
+// the stateless macro library (logic/math/strings/lists/iteration/…) is owned too
+for (const h of LIB_HEADS) OWNED_HEADS.add(h);
 
 /** Owned heads that are stubs (empty until a real backend exists). */
 export const STUB_HEADS = new Set([
@@ -63,12 +69,14 @@ export const STUB_HEADS = new Set([
     'lumiastatesynthesis', 'lumiamessagecount',
 ]);
 
-/** ST-native heads the importer leaves for SillyTavern, mapped to canonical casing. */
+/** ST-native heads the importer leaves for SillyTavern, mapped to canonical casing.
+ * (random/pick are NOT native passthroughs: Lumiverse's numeric-range semantics
+ * differ from ST's, so the library owns them.) */
 export const NATIVE_HEADS = new Map([
     'user', 'char', 'group', 'description', 'personality', 'scenario', 'persona',
     'mesExamples', 'input', 'lastMessage', 'lastUserMessage', 'lastCharMessage',
     'date', 'time', 'weekday', 'isotime', 'isodate', 'datetimeformat', 'idle_duration',
-    'random', 'pick', 'roll', 'trim', 'newline', 'noop', 'original', 'model', 'charVersion',
+    'roll', 'trim', 'newline', 'noop', 'original', 'model', 'charVersion',
 ].map(h => [h.toLowerCase(), h]));
 
 /** Find the next balanced {{...}} starting at or after `from`. */
@@ -184,12 +192,10 @@ export function createEvaluator(adapter) {
             (m, pre, scope, name) => pre + readVar(scope, name, state));
     }
 
-    function evalCondition(raw, state) {
-        let cond = raw.trim();
-        let inverted = false;
-        if (cond.startsWith('!')) { inverted = true; cond = cond.slice(1).trim(); }
-        cond = evalText(cond, state);
-        cond = resolveShorthands(cond, state).trim();
+    /** Truthiness of an already-resolved condition string (comparison-aware). */
+    function conditionValueTruthy(cond) {
+        // unresolved macros mean the value couldn't be determined — falsy
+        if (cond.includes('{{') && cond.includes('}}')) return false;
         let truthy;
         // leftmost comparison operator, longest at that position
         let best = null;
@@ -214,14 +220,19 @@ export function createEvaluator(adapter) {
         } else {
             truthy = !isFalsy(cond);
         }
+        return truthy;
+    }
+
+    function evalCondition(raw, state) {
+        let cond = raw.trim();
+        let inverted = false;
+        if (cond.startsWith('!')) { inverted = true; cond = cond.slice(1).trim(); }
+        cond = evalText(cond, state);
+        cond = resolveShorthands(cond, state).trim();
+        const truthy = conditionValueTruthy(cond);
         return inverted ? !truthy : truthy;
     }
 
-    /**
-     * Given text and the position AFTER an opening scoped macro, find the
-     * matching {{lv:/head}}, honoring nested scoped blocks of any owned kind.
-     * Returns { body, closeEnd } or null when unclosed.
-     */
     /** True when a parsed head opens a scoped block ({{if cond}} with no '::' branch args). */
     function isScopedOpen(h) {
         return h.lv && !h.comment && !h.closing && !h.shorthand
@@ -246,6 +257,91 @@ export function createEvaluator(adapter) {
                 if (depth === 0) return { body: text.slice(from, m.start), closeEnd: m.end };
             }
             pos = m.end;
+        }
+    }
+
+    /**
+     * Find the matching {{lv:/name}} for a library scoped macro, counting
+     * nested opens of the same macro (aliases resolve to the same definition).
+     * Limitation: an inline (closer-less) use of the same macro inside its own
+     * scoped body will miscount — rare enough to accept.
+     */
+    function findLibBlockEnd(text, from, def) {
+        let depth = 1;
+        let pos = from;
+        while (true) {
+            const m = findMacro(text, pos);
+            if (!m) return null;
+            const h = parseHead(m.inner);
+            if (h.lv && !h.comment && !h.shorthand && h.head) {
+                const hDef = LIB_INDEX.get(h.head.toLowerCase().split('.')[0]);
+                if (hDef === def) {
+                    if (h.closing) {
+                        depth--;
+                        if (depth === 0) return { body: text.slice(from, m.start), closeEnd: m.end };
+                    } else {
+                        depth++;
+                    }
+                }
+            }
+            pos = m.end;
+        }
+    }
+
+    /** Top-level scoped child blocks of the given head names inside a body (for scoped switch). */
+    function scopedChildren(body, names, state) {
+        const out = [];
+        let pos = 0;
+        while (true) {
+            const m = findMacro(body, pos);
+            if (!m) break;
+            const h = parseHead(m.inner);
+            const base = (h.head || '').toLowerCase().split('.')[0];
+            if (h.lv && !h.comment && !h.closing && names.includes(base)) {
+                const def = LIB_INDEX.get(base);
+                const block = def ? findLibBlockEnd(body, m.end, def) : null;
+                if (block) {
+                    const argsRaw = h.rest ?? '';
+                    out.push({ head: base, args: argsRaw === '' ? [] : splitArgs(argsRaw), body: block.body });
+                    pos = block.closeEnd;
+                    continue;
+                }
+            }
+            pos = m.end;
+        }
+        return out;
+    }
+
+    /** Run a library macro with the shared handler context. */
+    function runLibMacro(def, h, state, scoped) {
+        const argsRaw = h.rest ?? '';
+        const rawArgs = argsRaw === '' ? [] : splitArgs(argsRaw);
+        const ctx = {
+            rawArgs,
+            get args() {
+                if (!this._args) this._args = rawArgs.map(a => evalText(a, state));
+                return this._args;
+            },
+            resolve: (s) => evalText(s ?? '', state),
+            isScoped: !!scoped,
+            body: scoped ? scoped.body : '',
+            isTruthy: (s) => conditionValueTruthy(String(s ?? '').trim()),
+            evalCondition: (s) => evalCondition(String(s ?? ''), state),
+            vars: {
+                get: (n) => state.vars.has(n) ? state.vars.get(n) : '',
+                set: (n, v) => state.vars.set(n, String(v)),
+                has: (n) => state.vars.has(n),
+                del: (n) => state.vars.delete(n),
+            },
+            sliders: a.getSliders() || {},
+            sliderDefaults: a.getSliderDefaults?.() || {},
+            scopedChildren: (body, names) => scopedChildren(body, names, state),
+        };
+        try {
+            return String(def.fn(ctx) ?? '');
+        } catch (err) {
+            a.report('error', `${h.head}: ${err.message}`);
+            return '';
         }
     }
 
@@ -292,8 +388,16 @@ export function createEvaluator(adapter) {
                 return '';
             }
             case 'getvar': case 'var': {
-                const [name] = resolveArgs();
-                return readVar(scopeOf(head), name.trim(), state);
+                const args = resolveArgs();
+                const name = (args[0] ?? '').trim();
+                if ((args[1] ?? '').trim().toLowerCase() === 'ison') {
+                    // multiselect AND-query: 'true' iff every listed key is selected
+                    const wanted = (args[2] ?? '').split(',').map(s => s.trim()).filter(Boolean);
+                    if (!wanted.length) return 'true';
+                    const current = new Set(readVar('.', name, state).split(',').map(s => s.trim()).filter(Boolean));
+                    return wanted.every(k => current.has(k)) ? 'true' : 'false';
+                }
+                return readVar(scopeOf(head), name, state);
             }
             case 'addvar': {
                 const [name, val] = resolveArgs();
@@ -328,7 +432,11 @@ export function createEvaluator(adapter) {
         if (head === 'isnarrator') return '';
         if (head === 'groupothers') return a.groupOthers();
         if (head === 'isgroupchat') return a.isGroupChat?.() ? 'true' : 'false';
-        if (head === 'not') return isFalsy(resolveArgs().join('::')) ? 'true' : 'false';
+        if (head === 'append' || head === 'blk') return ''; // sentinel leftovers
+
+        // stateless library (inline form; scoped forms are handled in evalText)
+        const libDef = LIB_INDEX.get(head);
+        if (libDef) return runLibMacro(libDef, h, state, null);
 
         if (STUB_HEADS.has(head)) { a.report('stub', head); return ''; }
 
@@ -383,6 +491,20 @@ export function createEvaluator(adapter) {
                 pos = block.closeEnd; continue;
             }
 
+            // library macros with scoped bodies ({{lv:foreach::…}}…{{lv:/foreach}})
+            if (!h.closing && !h.comment && !h.shorthand && h.head) {
+                const def = LIB_INDEX.get(h.head.toLowerCase().split('.')[0]);
+                if (def?.scoped) {
+                    const block = findLibBlockEnd(text, m.end, def);
+                    if (block) {
+                        out += runLibMacro(def, h, state, { body: block.body });
+                        pos = block.closeEnd;
+                        continue;
+                    }
+                    if (def.scoped === 'required') { pos = m.end; continue; } // body missing — drop
+                }
+            }
+
             if (h.closing) { pos = m.end; continue; } // stray closer
             out += handleMacro(h, state);
             pos = m.end;
@@ -390,11 +512,71 @@ export function createEvaluator(adapter) {
         return out;
     }
 
+    const APPEND_RE = /\{\{lv:append::(user|assistant)::(\d+)\}\}/i;
+    const BLK_RE = /\{\{lv:blk\}\}/i;
+    const msgText = (m) => typeof m.content === 'string'
+        ? m.content
+        : Array.isArray(m.content) ? (m.content.find(p => p?.type === 'text')?.text ?? '') : '';
+
+    /**
+     * Lumiverse append-role semantics: messages carrying an {{lv:append::role::depth}}
+     * sentinel are removed and their content merged into the depth-th-from-last
+     * CHAT-HISTORY message of that role ("\n" separator, group contents joined
+     * directly). Preset-block messages (tagged {{lv:blk}}) are not valid targets.
+     * No target → the append is dropped, exactly like Lumiverse.
+     */
+    function applyAppends(chat) {
+        const appends = []; // in original order
+        for (let i = chat.length - 1; i >= 0; i--) {
+            const text = msgText(chat[i]);
+            const m = APPEND_RE.exec(text);
+            if (!m) continue;
+            appends.unshift({
+                baseRole: m[1].toLowerCase(),
+                depth: Number(m[2]),
+                content: text.replace(APPEND_RE, ''),
+            });
+            chat.splice(i, 1);
+        }
+        if (!appends.length) return;
+
+        const groups = new Map();
+        for (const ap of appends) {
+            const key = `${ap.baseRole}:${ap.depth}`;
+            if (!groups.has(key)) groups.set(key, []);
+            groups.get(key).push(ap);
+        }
+        for (const group of groups.values()) {
+            const { baseRole, depth } = group[0];
+            const combined = group.map(g => g.content).join('');
+            let roleCount = 0;
+            for (let i = chat.length - 1; i >= 0; i--) {
+                const msg = chat[i];
+                if (msg.role !== baseRole || msg.tool_calls) continue;
+                if (BLK_RE.test(msgText(msg))) continue; // preset block, not history
+                if (roleCount === depth) {
+                    if (typeof msg.content === 'string') {
+                        msg.content = msg.content + '\n' + combined;
+                    } else if (Array.isArray(msg.content)) {
+                        const part = msg.content.find(p => p?.type === 'text');
+                        if (part) part.text = part.text + '\n' + combined;
+                        else msg.content.unshift({ type: 'text', text: combined });
+                    }
+                    break;
+                }
+                roleCount++;
+            }
+            // target not found → dropped silently (Lumiverse parity)
+        }
+    }
+
     /**
      * Evaluate an array of chat-completion messages in place (shared state,
-     * in order). Removes messages that become empty. Returns the state.
+     * in order). Applies Lumiverse append-role relocation first, then evaluates;
+     * removes messages that become empty. Returns the state.
      */
     function evaluateMessages(chat) {
+        applyAppends(chat);
         const state = newState();
         for (const msg of chat) {
             if (typeof msg.content === 'string') {

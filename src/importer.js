@@ -64,6 +64,11 @@ function rewriteMacro(rawInner, report) {
         return `{{${LV_PREFIX}${flags}${close}${h.head}${rest.startsWith('::') ? rest : sep + rest}}}`;
     }
 
+    // closers for owned scoped macros: {{/foreach}}, {{/upper}}, …
+    if (h.closing && OWNED_HEADS.has(head)) {
+        return `{{${LV_PREFIX}/${h.head}}}`;
+    }
+
     if (OWNED_HEADS.has(head)) {
         const rest = rewriteArgsText(restOf(rawInner, h), report);
         if (STUB_HEADS.has(head)) report?.count('stubbed', h.head);
@@ -73,7 +78,7 @@ function rewriteMacro(rawInner, report) {
     if (NATIVE_HEADS.has(head)) {
         const canonical = NATIVE_HEADS.get(head);
         let rest = restOf(rawInner, h);
-        if (canonical === 'roll' || canonical === 'random' || canonical === 'pick') {
+        if (canonical === 'roll') {
             return `{{${canonical}${rest ? ':' + rest.trim() : ''}}}`;
         }
         rest = rewriteArgsText(rest, report);
@@ -127,13 +132,93 @@ export function parseLumiversePreset(json) {
     return json;
 }
 
-/** Flatten promptVariables (block-keyed) into one {name: value} object. */
+/**
+ * Flatten variable values into {name: value}. Values come from promptVariables;
+ * block-level definitions contribute defaults for variables never customized.
+ */
 export function extractVariables(preset) {
     const out = {};
+    for (const b of preset.blocks || []) {
+        for (const d of b.variables || []) {
+            if (d.name && d.defaultValue !== undefined) out[d.name] = d.defaultValue;
+        }
+    }
     for (const group of Object.values(preset.promptVariables || {})) {
         for (const [k, v] of Object.entries(group || {})) out[k] = v;
     }
     return out;
+}
+
+/**
+ * Variable groups for the UI, one per owning block, with full definitions:
+ * [{id, name, vars: [{name, label, type, min, max, step, description, options}]}]
+ * Blocks define rich metadata in `variables` (label/type/range); promptVariables
+ * only stores current values — merge both.
+ */
+/**
+ * Best-effort step-name harvest: prompts often define numbered checklists
+ * ("Step 6: Plan the Actual Content") whose token budgets are exposed as
+ * variables labeled "Step 6 …". Map step number → shortest clean title.
+ */
+export function extractStepTitles(preset) {
+    const titles = new Map();
+    for (const b of preset.blocks || []) {
+        const c = b.content || '';
+        for (const m of c.matchAll(/step\s*(\d{1,2})\s*[:\-—]\s*([^\n{(]{3,60})/gi)) {
+            const n = Number(m[1]);
+            const title = m[2].replace(/[\s\-–—:.,]+$/, '').trim();
+            if (title.length < 3 || /^\d+$/.test(title)) continue;
+            const prev = titles.get(n);
+            if (!prev || title.length < prev.length) titles.set(n, title);
+        }
+    }
+    return titles;
+}
+
+export function extractVariableGroups(preset) {
+    const groups = [];
+    const seenBlocks = new Set();
+    const stepTitles = extractStepTitles(preset);
+    // "Step 6 CoT Tokens" → "Step 6 · Plan the Actual Content" (original label stays in the tooltip)
+    const enrich = (label) => {
+        const m = /^step\s*(\d{1,2})\b/i.exec(label);
+        const title = m && stepTitles.get(Number(m[1]));
+        if (!title) return label;
+        return label.toLowerCase().includes(title.toLowerCase()) ? label : `Step ${m[1]} · ${title}`;
+    };
+    const makeVar = (name, def, value) => ({
+        name,
+        label: enrich(def?.label || name),
+        authorLabel: def?.label || name,
+        type: def?.type || ((value !== '' && !Number.isNaN(Number(value))) ? 'number' : 'text'),
+        min: def?.min ?? null,
+        max: def?.max ?? null,
+        step: def?.step ?? null,
+        description: def?.description || '',
+        options: (def?.options || []).map(o => ({ label: o.label ?? String(o.value), value: o.value })),
+    });
+    for (const [blockId, vars] of Object.entries(preset.promptVariables || {})) {
+        const block = (preset.blocks || []).find(b => b.id === blockId);
+        const defs = block?.variables || [];
+        const names = [...new Set([...Object.keys(vars || {}), ...defs.map(d => d.name)])];
+        if (!names.length) continue;
+        seenBlocks.add(blockId);
+        groups.push({
+            id: blockId,
+            name: (block?.name || 'Variables').trim(),
+            vars: names.map(n => makeVar(n, defs.find(d => d.name === n), vars?.[n])),
+        });
+    }
+    // blocks that define variables but have no stored values yet
+    for (const b of preset.blocks || []) {
+        if (!b.variables?.length || seenBlocks.has(b.id)) continue;
+        groups.push({
+            id: b.id,
+            name: (b.name || 'Variables').trim(),
+            vars: b.variables.map(d => makeVar(d.name, d, d.defaultValue)),
+        });
+    }
+    return groups;
 }
 
 /**
@@ -152,22 +237,37 @@ export function convertPreset(json, { uuid = () => crypto.randomUUID() } = {}) {
         let entry;
         if (MARKER_MAP[marker]) {
             const [ident, pure] = MARKER_MAP[marker];
+            const mRole = ROLE_MAP[b.role] || b.role;
+            const mTag = mRole === 'user' || mRole === 'assistant' ? '{{lv:blk}}' : '';
             entry = pure
                 ? { identifier: ident, name: b.name, system_prompt: true, marker: true }
                 : {
                     identifier: ident, name: b.name, system_prompt: true, marker: false,
-                    role: ROLE_MAP[b.role] || b.role,
-                    content: rewriteContent(b.content || '', report),
+                    role: mRole,
+                    content: mTag + rewriteContent(b.content || '', report),
                     injection_position: 0, injection_depth: 4, forbid_overrides: false,
                 };
         } else {
             const absolute = b.position === 'in_history' || b.position === 'post_history';
+            const isAppend = b.role === 'user_append' || b.role === 'assistant_append';
+            const role = ROLE_MAP[b.role] || b.role;
+            let content = rewriteContent(b.content || '', report);
+            if (isAppend) {
+                // Lumiverse merges append-role blocks INTO the depth-th chat-history
+                // message of the base role (dropped when no target exists). The
+                // sentinel tells the runtime to relocate this message's content.
+                content = `{{lv:append::${role}::${b.depth || 0}}}` + content;
+            } else if (role === 'user' || role === 'assistant') {
+                // tag preset-block messages so the append relocation can tell
+                // them apart from real chat history
+                content = '{{lv:blk}}' + content;
+            }
             entry = {
                 identifier: b.id || uuid(),
                 name: b.name,
                 system_prompt: false, marker: false,
-                role: ROLE_MAP[b.role] || b.role,
-                content: rewriteContent(b.content || '', report),
+                role,
+                content,
                 injection_position: absolute ? 1 : 0,
                 injection_depth: b.depth || 0,
                 injection_order: 100, injection_trigger: [],
@@ -212,7 +312,12 @@ export function convertPreset(json, { uuid = () => crypto.randomUUID() } = {}) {
     if (so.maxTokens) stPreset.openai_max_tokens = so.maxTokens;
     if (so.contextSize) stPreset.openai_max_context = so.contextSize;
 
-    return { stPreset, report, variables: extractVariables(p), lumiName: p.name || 'Lumiverse Preset' };
+    return {
+        stPreset, report,
+        variables: extractVariables(p),
+        variableGroups: extractVariableGroups(p),
+        lumiName: p.name || 'Lumiverse Preset',
+    };
 }
 
 const REGEX_PLACEMENT = { user_input: 1, ai_output: 2, slash_command: 3, world_info: 5, reasoning: 6 };

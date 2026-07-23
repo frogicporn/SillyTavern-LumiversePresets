@@ -294,6 +294,7 @@ export function createLumiaProvider(ctx, MODULE) {
                 hub.innerHTML = catalog.map(p => hubRowHtml(p, installed.has(p.packName))).join('');
                 for (const btn of hub.querySelectorAll('.lvp_hub_get')) {
                     btn.addEventListener('click', async () => {
+                        const idleIcon = btn.innerHTML;
                         btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i>';
                         try {
                             await addPackFromUrl(`${HUB_API}/${btn.dataset.slug}`);
@@ -301,7 +302,7 @@ export function createLumiaProvider(ctx, MODULE) {
                             renderUI(panel);
                         } catch (err) {
                             toastr.error(String(err.message || err), 'Pack install failed');
-                            btn.innerHTML = '<i class="fa-solid fa-download"></i>';
+                            btn.innerHTML = idleIcon;
                         }
                     });
                 }

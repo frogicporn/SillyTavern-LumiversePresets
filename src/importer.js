@@ -2,7 +2,7 @@
  * Lumiverse .preset.json → SillyTavern chat-completion preset.
  * Pure module (node-testable): no DOM, no ST imports.
  */
-import { findMacro, parseHead, splitArgs, OWNED_HEADS, STUB_HEADS, NATIVE_HEADS, LV_PREFIX } from './evaluator.js';
+import { findMacro, parseHead, splitArgs, OWNED_HEADS, STUB_HEADS, NATIVE_HEADS, LV_PREFIX, makeAppend, BLK_SENTINEL } from './evaluator.js';
 
 const MARKER_MAP = { // lumiverse marker -> [ST identifier, isPureMarker]
     main_prompt: ['main', false],
@@ -320,7 +320,7 @@ export function convertPreset(json, { uuid = () => crypto.randomUUID() } = {}) {
         if (MARKER_MAP[marker]) {
             const [ident, pure] = MARKER_MAP[marker];
             const mRole = ROLE_MAP[b.role] || b.role;
-            const mTag = mRole === 'user' || mRole === 'assistant' ? '{{lv:blk}}' : '';
+            const mTag = mRole === 'user' || mRole === 'assistant' ? BLK_SENTINEL : '';
             entry = pure
                 ? { identifier: ident, name: b.name, system_prompt: true, marker: true }
                 : {
@@ -338,11 +338,11 @@ export function convertPreset(json, { uuid = () => crypto.randomUUID() } = {}) {
                 // Lumiverse merges append-role blocks INTO the depth-th chat-history
                 // message of the base role (dropped when no target exists). The
                 // sentinel tells the runtime to relocate this message's content.
-                content = `{{lv:append::${role}::${b.depth || 0}}}` + content;
+                content = makeAppend(role, b.depth || 0) + content;
             } else if (role === 'user' || role === 'assistant') {
                 // tag preset-block messages so the append relocation can tell
                 // them apart from real chat history
-                content = '{{lv:blk}}' + content;
+                content = BLK_SENTINEL + content;
             }
             entry = {
                 identifier: b.id || uuid(),

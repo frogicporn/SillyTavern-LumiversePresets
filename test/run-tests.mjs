@@ -192,6 +192,34 @@ function makeAdapter(over = {}) {
     check('append role mapped to base', byId.c.role, 'assistant');
 }
 
+// ---------- sentinel make/match round-trip ----------
+{
+    const { makeAppend, BLK_SENTINEL, APPEND_RE, BLK_RE } = await import('../src/evaluator.js');
+    const m = APPEND_RE.exec(makeAppend('assistant', 3));
+    check('makeAppend matches APPEND_RE', [m?.[1], m?.[2]], ['assistant', '3']);
+    check('BLK_SENTINEL matches BLK_RE', BLK_RE.test(BLK_SENTINEL), true);
+}
+
+// ---------- makeCtx builds handler interface from raw caps ----------
+{
+    const { makeCtx } = await import('../src/macro-lib.js');
+    const ctx = makeCtx({
+        rawArgs: ['a', ' 5 '],
+        resolve: (s) => s.toUpperCase(),
+        truthy: (s) => s === 'X',
+        cond: (s) => s === 'yes',
+        bodyRaw: null,
+        vars: null, sliderDefaults: {}, blocks: () => [],
+    });
+    check('makeCtx resolves args', ctx.arg(0), 'A');
+    check('makeCtx raw arg unresolved', ctx.raw(0), 'a');
+    check('makeCtx argInt', ctx.argInt(1), 5);
+    check('makeCtx counts', [ctx.count, ctx.rawCount], [2, 2]);
+    check('makeCtx null body means no body', [ctx.hasBody, ctx.bodyRaw, ctx.body()], [false, '', '']);
+    check('makeCtx truthy trims', ctx.truthy(' X '), true);
+    check('makeCtx empty-string body counts as body', makeCtx({ rawArgs: [], resolve: (s) => s, bodyRaw: '' }).hasBody, true);
+}
+
 // ---------- stateless macro library ----------
 {
     const ev = createEvaluator(makeAdapter({ getSliders: () => ({ mood: 'dark', level: 7 }) }));
@@ -422,6 +450,7 @@ function makeAdapter(over = {}) {
         ],
     });
     check('native pack lumias', native.lumias.length, 2);
+    check('lucid.cards envelope unwrapped', parsePack({ success: true, pack: { packName: 'Hub', lumiaItems: [{ lumiaName: 'A', lumiaDefinition: 'd' }] } }).lumias.length, 1);
     check('native pack looms', native.looms.map(l => l.category), ['styles', 'utils']);
 
     const wb = parsePack({

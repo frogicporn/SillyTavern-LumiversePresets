@@ -15,9 +15,16 @@
  * engine never touches them; this evaluator only acts on lv:-prefixed macros.
  */
 
-import { LIB_INDEX, LIB_HEADS } from './macro-lib.js';
+import { LIB_INDEX, LIB_HEADS, makeCtx } from './macro-lib.js';
 
 export const LV_PREFIX = 'lv:';
+
+/** Sentinel vocabulary — the importer emits via makeAppend/BLK_SENTINEL, the
+ * evaluator matches via APPEND_RE/BLK_RE. Kept together so they can't drift. */
+export const makeAppend = (role, depth) => `{{${LV_PREFIX}append::${role}::${depth}}}`;
+export const BLK_SENTINEL = `{{${LV_PREFIX}blk}}`;
+export const APPEND_RE = /\{\{lv:append::(user|assistant)::(\d+)\}\}/i;
+export const BLK_RE = /\{\{lv:blk\}\}/i;
 
 const FALSY = new Set(['', '0', 'false', 'null', 'undefined', 'no', 'off']);
 const COMPARISON_OPS = ['==', '!=', '>=', '<=', '>', '<'];
@@ -313,29 +320,16 @@ export function createEvaluator(adapter) {
         return out;
     }
 
-    /** Run a library macro with the shared handler context. */
+    /** Run a library macro: assemble raw capabilities, let the library build its ctx. */
     function runLibMacro(def, h, state, scoped) {
         const argsRaw = h.rest ?? '';
-        const rawArgs = argsRaw === '' ? [] : splitArgs(argsRaw);
-        let resolvedCache = null;
-        const resolvedAll = () => (resolvedCache ??= rawArgs.map(s => evalText(s, state)));
-        const ctx = {
-            raw: (i) => rawArgs[i] ?? '',
-            rawCount: rawArgs.length,
-            arg: (i) => resolvedAll()[i] ?? '',
-            argInt: (i, d = 0) => {
-                const n = parseInt(resolvedAll()[i], 10);
-                return Number.isNaN(n) ? d : n;
-            },
-            argNum: (i) => parseFloat(resolvedAll()[i]),
-            all: () => [...resolvedAll()],
-            count: rawArgs.length,
-            resolve: (s) => evalText(s ?? '', state),
-            hasBody: !!scoped,
-            bodyRaw: scoped ? scoped.body : '',
-            body: () => evalText(scoped ? scoped.body : '', state),
-            truthy: (s) => conditionValueTruthy(String(s ?? '').trim()),
-            cond: (s) => evalCondition(String(s ?? ''), state),
+        const bodyRaw = scoped ? scoped.body : null;
+        const ctx = makeCtx({
+            rawArgs: argsRaw === '' ? [] : splitArgs(argsRaw),
+            resolve: (s) => evalText(s, state),
+            truthy: conditionValueTruthy,
+            cond: (s) => evalCondition(s, state),
+            bodyRaw,
             vars: {
                 get: (n) => state.vars.has(n) ? state.vars.get(n) : '',
                 set: (n, v) => state.vars.set(n, String(v)),
@@ -343,8 +337,8 @@ export function createEvaluator(adapter) {
                 del: (n) => state.vars.delete(n),
             },
             sliderDefaults: a.getSliderDefaults?.() || {},
-            blocks: (names) => scopedChildren(scoped ? scoped.body : '', names, state),
-        };
+            blocks: (names) => scopedChildren(bodyRaw ?? '', names, state),
+        });
         try {
             return String(def.fn(ctx) ?? '');
         } catch (err) {
@@ -520,8 +514,6 @@ export function createEvaluator(adapter) {
         return out;
     }
 
-    const APPEND_RE = /\{\{lv:append::(user|assistant)::(\d+)\}\}/i;
-    const BLK_RE = /\{\{lv:blk\}\}/i;
     const msgText = (m) => typeof m.content === 'string'
         ? m.content
         : Array.isArray(m.content) ? (m.content.find(p => p?.type === 'text')?.text ?? '') : '';

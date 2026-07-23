@@ -14,9 +14,14 @@
  *   summary: string
  */
 
+import { rootSettings } from './settings.js';
+import { esc, hubRowHtml, packHtml } from './ui-html.js';
+
 const LOOM_CATEGORIES = { 'Narrative Style': 'styles', 'Loom Utilities': 'utils', 'Retrofits': 'retrofits' };
 
 export function parsePack(json, source = '') {
+    // lucid.cards API responses wrap the pack in {success, pack}
+    if (json?.pack && (json.pack.lumiaItems || json.pack.loomItems)) json = json.pack;
     // Native Lumiverse pack format
     if (Array.isArray(json?.lumiaItems) || Array.isArray(json?.loomItems)) {
         return {
@@ -72,7 +77,7 @@ export function parsePack(json, source = '') {
 
 export function createLumiaProvider(ctx, MODULE) {
     function store() {
-        const s = ctx.extensionSettings[MODULE] = ctx.extensionSettings[MODULE] || {};
+        const s = rootSettings(ctx, MODULE);
         s.lumia = s.lumia || {
             packs: [],
             selection: { def: null, behaviors: [], personalities: [], styles: [], utils: [], retrofits: [] },
@@ -214,6 +219,17 @@ export function createLumiaProvider(ctx, MODULE) {
     }
 
     // ---------- pack management UI ----------
+    const HUB_API = 'https://lucid.cards/api/lumia-dlc';
+    let hubCatalog = null; // session cache
+
+    async function fetchHubCatalog() {
+        if (hubCatalog) return hubCatalog;
+        const res = await fetch(HUB_API);
+        if (!res.ok) throw new Error(`lucid.cards listing failed (HTTP ${res.status})`);
+        hubCatalog = (await res.json()).packs || [];
+        return hubCatalog;
+    }
+
     async function addPackFromUrl(url) {
         const res = await fetch(url);
         if (!res.ok) throw new Error(`Pack download failed (HTTP ${res.status})`);
@@ -245,36 +261,16 @@ export function createLumiaProvider(ctx, MODULE) {
             el.className = 'lvp_lumia';
             panel.appendChild(el);
         }
-        const esc = (t) => String(t).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-        const opt = (key, label, kind, multi) => {
-            const sel = multi ? s.selection[kind].includes(key) : s.selection[kind] === key;
-            return `<label class="checkbox_label"><input type="checkbox" data-kind="${kind}" data-key="${esc(key)}" data-multi="${multi ? 1 : 0}" ${sel ? 'checked' : ''}><span>${esc(label)}</span></label>`;
-        };
-
         let html = `<details><summary><b>Lumia / Loom packs</b> (${s.packs.length})</summary>
             <div class="lvp_pack_controls">
                 <input type="text" class="text_pole lvp_pack_url" placeholder="Pack URL (lucid.cards or raw JSON)">
                 <div class="menu_button lvp_pack_fetch">Fetch</div>
                 <div class="menu_button lvp_pack_upload">Upload</div>
-            </div>`;
+                <div class="menu_button lvp_hub_btn" title="Browse the official pack catalog"><i class="fa-solid fa-store"></i> lucid.cards</div>
+            </div>
+            <div class="lvp_hub" style="display:none"></div>`;
         for (const pack of s.packs) {
-            html += `<div class="lvp_pack"><div class="lvp_pack_head"><b>${esc(pack.name)}</b> <small>${esc(pack.author)}</small>
-                <i class="fa-solid fa-trash lvp_pack_del" data-pack="${esc(pack.name)}" title="Remove pack"></i></div>`;
-            if (pack.lumias.length) {
-                html += '<div class="lvp_sect">Definition (pick one):</div>';
-                for (const l of pack.lumias) html += opt(`${pack.name}/${l.name}`, l.name, 'def', false);
-                html += '<div class="lvp_sect">Behaviors:</div>';
-                for (const l of pack.lumias.filter(x => x.behavior)) html += opt(`${pack.name}/${l.name}`, l.name, 'behaviors', true);
-                html += '<div class="lvp_sect">Personalities:</div>';
-                for (const l of pack.lumias.filter(x => x.personality)) html += opt(`${pack.name}/${l.name}`, l.name, 'personalities', true);
-            }
-            for (const [cat, kind] of Object.entries(LOOM_CATEGORIES)) {
-                const items = pack.looms.filter(l => l.category === kind);
-                if (!items.length) continue;
-                html += `<div class="lvp_sect">${cat}:</div>`;
-                for (const l of items) html += opt(`${pack.name}/${l.name}`, l.name, kind, true);
-            }
-            html += '</div>';
+            html += packHtml(pack, s.selection, LOOM_CATEGORIES);
         }
         html += `<div class="lvp_sect"><label class="checkbox_label"><input type="checkbox" class="lvp_sovhand" ${s.sovHand.active ? 'checked' : ''}><span>Sovereign Hand (co-pilot mode)</span></label>
             <textarea class="text_pole lvp_sovhand_text" placeholder="Standing instructions for Sovereign Hand">${esc(s.sovHand.instructions)}</textarea></div>
@@ -286,6 +282,32 @@ export function createLumiaProvider(ctx, MODULE) {
             if (!url) return;
             try { await addPackFromUrl(url); toastr.success('Pack added'); renderUI(panel); }
             catch (err) { toastr.error(String(err.message || err), 'Pack fetch failed'); }
+        });
+        el.querySelector('.lvp_hub_btn')?.addEventListener('click', async () => {
+            const hub = el.querySelector('.lvp_hub');
+            if (hub.style.display !== 'none') { hub.style.display = 'none'; return; }
+            hub.style.display = '';
+            hub.innerHTML = '<div class="lvp_hint">Loading catalog…</div>';
+            try {
+                const catalog = await fetchHubCatalog();
+                const installed = new Set(store().packs.map(p => p.name));
+                hub.innerHTML = catalog.map(p => hubRowHtml(p, installed.has(p.packName))).join('');
+                for (const btn of hub.querySelectorAll('.lvp_hub_get')) {
+                    btn.addEventListener('click', async () => {
+                        btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i>';
+                        try {
+                            await addPackFromUrl(`${HUB_API}/${btn.dataset.slug}`);
+                            toastr.success(`${btn.dataset.name} installed`);
+                            renderUI(panel);
+                        } catch (err) {
+                            toastr.error(String(err.message || err), 'Pack install failed');
+                            btn.innerHTML = '<i class="fa-solid fa-download"></i>';
+                        }
+                    });
+                }
+            } catch (err) {
+                hub.innerHTML = `<div class="lvp_hint">Catalog unavailable: ${esc(err.message || err)}</div>`;
+            }
         });
         el.querySelector('.lvp_pack_upload')?.addEventListener('click', () => {
             const input = document.createElement('input');

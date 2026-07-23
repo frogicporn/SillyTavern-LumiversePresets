@@ -14,7 +14,22 @@
  *   with {{if}} conditions.
  * - A "list" is a comma-separated string; items are trimmed, blanks dropped.
  *
- * Handler context (built by the evaluator):
+ * The handler context is built HERE by makeCtx (below) from the evaluator's
+ * raw capabilities, so this file owns the interface handlers consume.
+ */
+
+/**
+ * Build the handler context from the evaluator's raw capabilities (`caps`):
+ *   rawArgs        — unresolved argument strings (already ::-split)
+ *   resolve(s)     — evaluate macros in a string
+ *   truthy(s)      — condition truthiness (Lumiverse falsy set + comparisons)
+ *   cond(s)        — full {{if}}-style condition evaluation
+ *   bodyRaw        — unresolved {{/name}} scoped-body text, null when absent
+ *   vars           — ephemeral variable scope: get/set/has/del
+ *   sliderDefaults — creator-declared preset variable defaults
+ *   blocks(names)  — top-level scoped child blocks in bodyRaw (for switch)
+ *
+ * Resulting ctx (what handlers see):
  *   arg(i)        — i-th argument, macro-resolved ('' when absent)
  *   argInt(i, d)  — i-th argument as integer with fallback
  *   argNum(i)     — i-th argument as float (NaN when absent/invalid)
@@ -22,16 +37,37 @@
  *   count         — number of arguments supplied
  *   raw(i)        — i-th argument UNRESOLVED (for lazy/short-circuit macros)
  *   rawCount      — number of raw arguments
- *   resolve(s)    — evaluate macros in a string
  *   hasBody       — true when the macro has a {{/name}} scoped body
- *   bodyRaw       — the unresolved body text
+ *   bodyRaw       — the unresolved body text ('' when none)
  *   body()        — the resolved body text
- *   truthy(s)     — condition truthiness (Lumiverse falsy set + comparisons)
- *   cond(s)       — full {{if}}-style condition evaluation
- *   vars          — ephemeral variable scope: get/set/has/del
- *   sliderDefaults — creator-declared preset variable defaults
- *   blocks(names) — top-level scoped child blocks in bodyRaw (for switch)
+ *   resolve/truthy/cond/vars/sliderDefaults/blocks — as in caps
  */
+export function makeCtx(caps) {
+    const { rawArgs } = caps;
+    let resolvedCache = null;
+    const resolvedAll = () => (resolvedCache ??= rawArgs.map(s => caps.resolve(s)));
+    return {
+        raw: (i) => rawArgs[i] ?? '',
+        rawCount: rawArgs.length,
+        arg: (i) => resolvedAll()[i] ?? '',
+        argInt: (i, d = 0) => {
+            const n = parseInt(resolvedAll()[i], 10);
+            return Number.isNaN(n) ? d : n;
+        },
+        argNum: (i) => parseFloat(resolvedAll()[i]),
+        all: () => [...resolvedAll()],
+        count: rawArgs.length,
+        resolve: (s) => caps.resolve(s ?? ''),
+        hasBody: caps.bodyRaw !== null,
+        bodyRaw: caps.bodyRaw ?? '',
+        body: () => caps.resolve(caps.bodyRaw ?? ''),
+        truthy: (s) => caps.truthy(String(s ?? '').trim()),
+        cond: (s) => caps.cond(String(s ?? '')),
+        vars: caps.vars,
+        sliderDefaults: caps.sliderDefaults,
+        blocks: caps.blocks,
+    };
+}
 
 const LIST_CAP = 1000;
 const REPEAT_CAP = 1000;
